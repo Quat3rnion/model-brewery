@@ -49,7 +49,8 @@ export function tokenRows(trace: Record<string, unknown>): TokenRow[] {
   const byEnd = new Map<number, unknown>();
   steps.forEach((step, k) => {
     const s = obj(step);
-    if (s && typeof s.first === 'number' && typeof s.n === 'number' && next[k] !== undefined) byEnd.set(s.first + s.n - 1, next[k]);
+    if (s && typeof s.first === 'number' && typeof s.n === 'number' && next[k] !== undefined)
+      byEnd.set(s.first + s.n - 1, next[k]);
   });
   return tokens.map((t, index) => {
     const o = obj(t);
@@ -70,15 +71,30 @@ export function tokenRows(trace: Record<string, unknown>): TokenRow[] {
  * The engine reports alignment.status: aligned, prefix_only (only the first
  * matched_prefix_tokens positions pair up) or not_aligned (no pairing).
  */
-export function comparability(alignment: unknown): { comparable: boolean; status: string; prefix: number | null; text: string } {
+export function comparability(alignment: unknown): {
+  comparable: boolean;
+  status: string;
+  prefix: number | null;
+  text: string;
+} {
   const a = obj(alignment);
   const reason = a && typeof a.reason === 'string' && a.reason ? ` ${a.reason}` : '';
   if (!a || typeof a.status !== 'string')
-    return { comparable: false, status: 'unknown', prefix: null, text: 'The result has no alignment status. Outputs are shown side by side; trace values are not compared.' };
+    return {
+      comparable: false,
+      status: 'unknown',
+      prefix: null,
+      text: 'The result has no alignment status. Outputs are shown side by side; trace values are not compared.',
+    };
   const prefix = typeof a.matched_prefix_tokens === 'number' ? a.matched_prefix_tokens : null;
   switch (a.status) {
     case 'aligned':
-      return { comparable: true, status: a.status, prefix, text: `Inputs, positions and signal meanings match. Trace values can be compared directly.${reason}` };
+      return {
+        comparable: true,
+        status: a.status,
+        prefix,
+        text: `Inputs, positions and signal meanings match. Trace values can be compared directly.${reason}`,
+      };
     case 'prefix_only':
       // Matching token IDs do not assert matching layer or expert meanings.
       return {
@@ -88,8 +104,18 @@ export function comparability(alignment: unknown): { comparable: boolean; status
         text: `The first ${prefix ?? '?'} token positions have the same input tokens. The engine does not assert that layer or expert signals mean the same thing, so trace values are not compared directly.${reason}`,
       };
     case 'not_aligned':
-      return { comparable: false, status: a.status, prefix, text: `No positions pair up. Outputs are shown side by side only.${reason}` };
+      return {
+        comparable: false,
+        status: a.status,
+        prefix,
+        text: `No positions pair up. Outputs are shown side by side only.${reason}`,
+      };
     default:
-      return { comparable: false, status: a.status, prefix, text: `Unknown alignment status "${a.status}". Values are not compared.${reason}` };
+      return {
+        comparable: false,
+        status: a.status,
+        prefix,
+        text: `Unknown alignment status "${a.status}". Values are not compared.${reason}`,
+      };
   }
 }

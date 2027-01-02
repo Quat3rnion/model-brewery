@@ -37,7 +37,9 @@ X4C = Path("/arboretum/x4c-evidence")
 W0 = Path("/arboretum/llama-w0")
 PIN = Path("/arboretum/pins/lanternfish-x4c-e0fd1b7")
 W0_LIBS = Path("/arboretum/pins/lanternfish-0ea30b3.libs.sha256")
-QUANTIZER = Path("/arboretum/brewery-wbux-release/releases/8c915d083dabc9afd43dede95cbd715cae972231/runtime/gguf/llama-quantize")
+QUANTIZER = Path(
+    "/arboretum/brewery-wbux-release/releases/8c915d083dabc9afd43dede95cbd715cae972231/runtime/gguf/llama-quantize"
+)
 EVAL = X4 / "bins/x4-kl"
 REFERENCE = Path("/arboretum/models/qwen2.5-0.5b-instruct-w0/Qwen2.5-0.5B-Instruct.bf16.gguf")
 QUANTIZED = REFERENCE.with_name("qwen2.5-0.5b-instruct-q4_k_m.gguf")
@@ -90,9 +92,10 @@ def prepare(scratch, cache):
         require(len(held_out) == 8 and all((category, line) in raw for line in held_out))
         lines.extend(normalize(line) for line in held_out)
     require(len(set(lines)) == 16)
-    require(not {line.casefold() for line in lines} & {
-        normalize(line).casefold() for line in w4.read_text().splitlines()
-    })
+    require(
+        not {line.casefold() for line in lines}
+        & {normalize(line).casefold() for line in w4.read_text().splitlines()}
+    )
     dolly = handoff / "dolly.txt"
     dolly.write_bytes(("\n".join(lines) + "\n").encode())
     verified(dolly, DOLLY)
@@ -173,8 +176,11 @@ def random_pairs(template, seed, quantized, base, align):
         upper, lower = pair["raise"], pair["lower"]
         high, low = quantized.tensors[upper], quantized.tensors[lower]
         require(high.dims == low.dims)
-        pool = [n for n in base if n.startswith("blk.") and n not in seen
-                and quantized.tensors[n].dims == high.dims]
+        pool = [
+            n
+            for n in base
+            if n.startswith("blk.") and n not in seen and quantized.tensors[n].dims == high.dims
+        ]
         rise = rng.choice(sorted(n for n in pool if base[n] == base[upper]))
         fall = rng.choice(sorted(n for n in pool if base[n] == base[lower]))
         a, b = quantized.tensors[rise], quantized.tensors[fall]
@@ -207,11 +213,13 @@ def plan(scratch, evidence):
     plans = {}
     with f32.open("rb") as ref, verified(QUANTIZED, QUANTIZED_SHA).open("rb") as quant:
         reference, quantized = read_gguf(ref), read_gguf(quant)
-        base = {n: TYPES[t.kind] for n, t in quantized.tensors.items()
-                if t.kind in TYPES and n != "output.weight"}
+        base = {
+            n: TYPES[t.kind] for n, t in quantized.tensors.items() if t.kind in TYPES and n != "output.weight"
+        }
         require(base == prior["uniform_profile"]["overrides"])
-        ordinary = {f"seed-{seed}": random_pairs(template, seed, quantized, base, align)
-                    for seed in range(1, 7)}
+        ordinary = {
+            f"seed-{seed}": random_pairs(template, seed, quantized, base, align) for seed in range(1, 7)
+        }
         require(all(prior_controls[name] == pairs for name, pairs in ordinary.items()))
         for train, test in (("dolly", "w4"), ("w4", "dolly")):
             spec = load(scratch / "handoff" / f"{train}.json")
@@ -248,14 +256,27 @@ def plan(scratch, evidence):
                 seed += 1
                 require(seed <= 100)
             if train == "w4":
-                require(all(prior_controls[name] == rows for name, rows in exchange.items()
-                           if name.startswith("corpus-matched")))
+                require(
+                    all(
+                        prior_controls[name] == rows
+                        for name, rows in exchange.items()
+                        if name.startswith("corpus-matched")
+                    )
+                )
             plans[train] = {
-                "train": train, "train_sha256": CORPORA[train], "positions": cpu["observation_count"],
-                "test": test, "test_sha256": CORPORA[test], "cpu_mean_nll": cpu["loss"],
-                "cuda_mean_nll": gpu["loss"], "cpu_cuda_loss_error": loss_error,
-                "max_abs_attribution_error": max(abs(scores["cpu"][n] - v) for n, v in scores["cuda"].items()),
-                "exchange": exchange, "profiles": {name: overrides(p) for name, p in exchange.items()},
+                "train": train,
+                "train_sha256": CORPORA[train],
+                "positions": cpu["observation_count"],
+                "test": test,
+                "test_sha256": CORPORA[test],
+                "cpu_mean_nll": cpu["loss"],
+                "cuda_mean_nll": gpu["loss"],
+                "cpu_cuda_loss_error": loss_error,
+                "max_abs_attribution_error": max(
+                    abs(scores["cpu"][n] - v) for n, v in scores["cuda"].items()
+                ),
+                "exchange": exchange,
+                "profiles": {name: overrides(p) for name, p in exchange.items()},
             }
             print(f"{train} -> {test}: CPU and CUDA choose the same exchanges: {pairs}", flush=True)
     save(evidence / "plans.json", plans)
@@ -299,46 +320,80 @@ def evaluate(scratch, evidence, work):
         require(fold["test_sha256"] == CORPORA[fold["test"]])
         require(len(fold["profiles"]) == 11)
     require(plans["dolly"]["profiles"]["uniform"] == plans["w4"]["profiles"]["uniform"])
-    corpora = {name: verified(scratch / "handoff" / f"{name}.txt", digest).read_bytes()
-               for name, digest in CORPORA.items()}
+    corpora = {
+        name: verified(scratch / "handoff" / f"{name}.txt", digest).read_bytes()
+        for name, digest in CORPORA.items()
+    }
     bins = scratch / "bins"
     dist, worker = work / "dist", work / "worker"
     dist.mkdir()
     (dist / "index.html").write_text("<title>Isolated X4 generalization</title>\n")
     worker.mkdir(mode=0o700)
     cfg = work / "worker.json"
-    save(cfg, {
-        "root": str(worker), "source_roots": [str(REFERENCE.parent)],
-        "engine": str(bins / "brewery-engine"), "disk_reserve_bytes": 0,
-        "engine_env": {"BREWERY_GGUF_QUANTIZER": str(QUANTIZER), "BREWERY_CPU_THREADS": "16"},
-    })
+    save(
+        cfg,
+        {
+            "root": str(worker),
+            "source_roots": [str(REFERENCE.parent)],
+            "engine": str(bins / "brewery-engine"),
+            "disk_reserve_bytes": 0,
+            "engine_env": {"BREWERY_GGUF_QUANTIZER": str(QUANTIZER), "BREWERY_CPU_THREADS": "16"},
+        },
+    )
     cfg.chmod(0o600)
     dispatch = work / "dispatch.json"
-    save(dispatch, {"hosts": {"local": {"local": True, "worker": str(bins / "brewery-worker"),
-                                       "config": str(cfg), "capabilities": {"gguf_output": True}}}})
+    save(
+        dispatch,
+        {
+            "hosts": {
+                "local": {
+                    "local": True,
+                    "worker": str(bins / "brewery-worker"),
+                    "config": str(cfg),
+                    "capabilities": {"gguf_output": True},
+                }
+            }
+        },
+    )
     env = {"PATH": "/usr/bin:/bin", "HOME": str(work), "TMPDIR": "/arboretum/tmp"}
-    stack = dict(env, BREWERY_LISTEN="127.0.0.1:0", BREWERY_DATA=str(work / "state"),
-                 BREWERY_WEB_DIST=str(dist), BREWERY_DISPATCH=str(bins / "brewery-dispatch"),
-                 BREWERY_DISPATCH_CONFIG=str(dispatch), BREWERY_POLL_MS="100")
+    stack = dict(
+        env,
+        BREWERY_LISTEN="127.0.0.1:0",
+        BREWERY_DATA=str(work / "state"),
+        BREWERY_WEB_DIST=str(dist),
+        BREWERY_DISPATCH=str(bins / "brewery-dispatch"),
+        BREWERY_DISPATCH_CONFIG=str(dispatch),
+        BREWERY_POLL_MS="100",
+    )
     log = evidence / "controller.log"
     conversions, results = {}, {}
     opener = build_opener(ProxyHandler({}))
     with log.open("wb") as stream:
         controller = subprocess.Popen([bins / "brewery"], env=stack, stdout=stream, stderr=stream)
         try:
+
             def listen():
                 require(controller.poll() is None, f"Controller stopped: {log}")
                 prefix = "brewery listening on http://127.0.0.1:"
-                return next((line.removeprefix(prefix) for line in log.read_text().splitlines()
-                             if line.startswith(prefix)), None)
+                return next(
+                    (
+                        line.removeprefix(prefix)
+                        for line in log.read_text().splitlines()
+                        if line.startswith(prefix)
+                    ),
+                    None,
+                )
 
             port = int(wait(listen, timeout=10))
             require(1024 <= port <= 65535 and port not in (3000, 4095, 4141))
             origin = f"http://127.0.0.1:{port}"
 
             def http(path, data=None):
-                req = Request(origin + path, None if data is None else json.dumps(data).encode(),
-                              {"Content-Type": "application/json"})
+                req = Request(
+                    origin + path,
+                    None if data is None else json.dumps(data).encode(),
+                    {"Content-Type": "application/json"},
+                )
                 try:
                     with opener.open(req, timeout=30) as response:
                         return json.load(response)
@@ -355,11 +410,17 @@ def evaluate(scratch, evidence, work):
                 key = tuple(sorted(overrides.items()))
                 if key not in conversions:
                     print(f"Convert {label}", flush=True)
-                    profile = http("/api/profiles", dict(format="gguf", preset="Q4_K_M",
-                                                        name=f"X4g {label}", overrides=overrides))
+                    profile = http(
+                        "/api/profiles",
+                        dict(format="gguf", preset="Q4_K_M", name=f"X4g {label}", overrides=overrides),
+                    )
                     require(profile["overrides"] == overrides)
-                    req = dict(format="gguf", input_ids=[ref_id], profile_revision=profile["revision"],
-                               options={"threads": 16})
+                    req = dict(
+                        format="gguf",
+                        input_ids=[ref_id],
+                        profile_revision=profile["revision"],
+                        options={"threads": 16},
+                    )
                     jid = http("/api/conversions", req)["id"]
                     receipt = wait(lambda: terminal(jid), timeout=1200)
                     save(evidence / f"{label}-receipt.json", receipt)
@@ -370,9 +431,16 @@ def evaluate(scratch, evidence, work):
                     require(output.is_relative_to(worker))
                     size, digest = output.stat().st_size, sha(output)
                     require(size == TARGET_BYTES, (label, size))
-                    conversions[key] = (output, {"bytes": size, "sha256": digest, "conversion_id": jid,
-                                                  "profile_revision": profile["revision"],
-                                                  "receipt": f"{label}-receipt.json"})
+                    conversions[key] = (
+                        output,
+                        {
+                            "bytes": size,
+                            "sha256": digest,
+                            "conversion_id": jid,
+                            "profile_revision": profile["revision"],
+                            "receipt": f"{label}-receipt.json",
+                        },
+                    )
                 return conversions[key]
 
             uniform, info = managed("uniform", plans["w4"]["profiles"]["uniform"])
@@ -386,23 +454,35 @@ def evaluate(scratch, evidence, work):
                     output, info = managed(label, overrides)
                     print(f"Score {label}", flush=True)
                     with (work / f"{label}.log").open("wb") as err:
-                        result = subprocess.run([EVAL, REFERENCE, uniform, output, "8"],
-                                                env=dict(env, LD_LIBRARY_PATH=str(W0 / "build/bin")),
-                                                input=corpora[test], stdout=subprocess.PIPE, stderr=err,
-                                                check=True, timeout=120)
+                        result = subprocess.run(
+                            [EVAL, REFERENCE, uniform, output, "8"],
+                            env=dict(env, LD_LIBRARY_PATH=str(W0 / "build/bin")),
+                            input=corpora[test],
+                            stdout=subprocess.PIPE,
+                            stderr=err,
+                            check=True,
+                            timeout=120,
+                        )
                     raw = json.loads(result.stdout)
                     require(raw["prompts"] == 16 and raw["positions"] == EVAL_POSITIONS[test])
-                    row = {"perplexity": raw["proposal_perplexity"], "mean_kl": raw["proposal_mean_kl"]} | info
+                    row = {
+                        "perplexity": raw["proposal_perplexity"],
+                        "mean_kl": raw["proposal_mean_kl"],
+                    } | info
                     if test == "w4" and (name == "uniform" or name.startswith("seed-")):
-                        for value, expected in zip((row["perplexity"], row["mean_kl"]), known[name], strict=True):
+                        for value, expected in zip(
+                            (row["perplexity"], row["mean_kl"]), known[name], strict=True
+                        ):
                             require(math.isclose(value, expected, rel_tol=1e-6), (label, value, expected))
                     rows[name] = row
                     save(evidence / f"{train}-to-{test}-partial.json", rows)
                 results[train] = {
-                    "evaluation_corpus": test, "evaluation_sha256": CORPORA[test],
+                    "evaluation_corpus": test,
+                    "evaluation_sha256": CORPORA[test],
                     "evaluation_positions": EVAL_POSITIONS[test],
                     "reference_perplexity": raw["reference_perplexity"],
-                    "recipes": rows, "random_original": controls_summary(rows, "seed-"),
+                    "recipes": rows,
+                    "random_original": controls_summary(rows, "seed-"),
                     "random_exchange_matched": controls_summary(rows, "corpus-matched-seed-"),
                 }
                 save(evidence / "results.json", results)

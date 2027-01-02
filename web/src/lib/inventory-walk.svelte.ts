@@ -11,9 +11,11 @@ import type { JobDetail, JobSummary, Model, NewJob } from './types';
 import { inventoryJob, supersededInventory, walkInventory, type InventoryWalk } from './weightmap';
 
 /** Expected source digest from a Library entry (HF prefers bundle_sha256). */
-export function expectedSourceSha(source: Pick<Model, 'kind' | 'sha256' | 'bundle_sha256'>): string | undefined {
+export function expectedSourceSha(
+  source: Pick<Model, 'kind' | 'sha256' | 'bundle_sha256'>,
+): string | undefined {
   return source.kind === 'hf'
-    ? validSha(source.bundle_sha256) ?? validSha(source.sha256)
+    ? (validSha(source.bundle_sha256) ?? validSha(source.sha256))
     : validSha(source.sha256);
 }
 
@@ -74,7 +76,11 @@ export class InventoryWalker {
    * Observe a job for visit visibility and load its detail once per
    * `brewery.dataVersion` when it has succeeded and is not yet cached.
    */
-  want(job: JobSummary | null | undefined, version = brewery.dataVersion, preReject?: string | null): void {
+  want(
+    job: JobSummary | null | undefined,
+    version = brewery.dataVersion,
+    preReject?: string | null,
+  ): void {
     this.visit.observe(job);
     if (job?.state !== 'succeeded') return;
     const jobId = job.id;
@@ -83,22 +89,30 @@ export class InventoryWalker {
         this.rejected.set(jobId, preReject);
         return;
       }
-      if (this.#loaded.has(jobId) || this.rejected.has(jobId) || this.#attempted.get(jobId) === version) return;
+      if (
+        this.#loaded.has(jobId) ||
+        this.rejected.has(jobId) ||
+        this.#attempted.get(jobId) === version
+      )
+        return;
       this.#attempted.set(jobId, version);
       this.#loaded.set(jobId, null);
-      void this.#loadDetail(jobId).then((detail) => {
-        const problem = this.#validate!(jobId, detail);
-        if (problem) {
-          this.rejected.set(jobId, problem);
+      void this.#loadDetail(jobId).then(
+        (detail) => {
+          const problem = this.#validate!(jobId, detail);
+          if (problem) {
+            this.rejected.set(jobId, problem);
+            this.#loaded.delete(jobId);
+            return;
+          }
+          this.#loaded.set(jobId, detail);
+          this.detailErrors.delete(jobId);
+        },
+        (error) => {
+          this.detailErrors.set(jobId, errorText(error));
           this.#loaded.delete(jobId);
-          return;
-        }
-        this.#loaded.set(jobId, detail);
-        this.detailErrors.delete(jobId);
-      }, (error) => {
-        this.detailErrors.set(jobId, errorText(error));
-        this.#loaded.delete(jobId);
-      });
+        },
+      );
       return;
     }
     if (brewery.details[jobId] || this.#attempted.get(jobId) === version) return;
@@ -141,14 +155,24 @@ export class InventoryWalker {
     return out;
   }
 
-  walk(source: Pick<Model, 'id' | 'host'>, jobs: readonly JobSummary[], options: WalkRequestOptions = {}): InventoryWalk {
+  walk(
+    source: Pick<Model, 'id' | 'host'>,
+    jobs: readonly JobSummary[],
+    options: WalkRequestOptions = {},
+  ): InventoryWalk {
     return walkInventory(source, jobs, this.details, options);
   }
 
   /** Build the next-page and page-one requests for the current walk state. */
-  requests(source: Pick<Model, 'id' | 'host'>, walk: InventoryWalk | null, packed = false): { need: NewJob | null; firstPage: NewJob } {
+  requests(
+    source: Pick<Model, 'id' | 'host'>,
+    walk: InventoryWalk | null,
+    packed = false,
+  ): { need: NewJob | null; firstPage: NewJob } {
     return {
-      need: walk?.need ? inventoryJob(source.id, source.host, walk.need.offset, walk.need.sha, packed) : null,
+      need: walk?.need
+        ? inventoryJob(source.id, source.host, walk.need.offset, walk.need.sha, packed)
+        : null,
       firstPage: inventoryJob(source.id, source.host, 0, undefined, packed),
     };
   }

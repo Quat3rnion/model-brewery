@@ -19,7 +19,6 @@
     estimateTraceBytes,
     needsFullDump,
     parseIndexList,
-    type PatchForm,
     type TraceRole,
   } from '../lib/weightspace';
   import ModelSelect from '../components/ModelSelect.svelte';

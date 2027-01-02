@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount } from 'svelte';
   import Badge from '../components/Badge.svelte';
   import JobLink from '../components/JobLink.svelte';
   import LoadError from '../components/LoadError.svelte';

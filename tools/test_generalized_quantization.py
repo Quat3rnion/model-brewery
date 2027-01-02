@@ -149,7 +149,11 @@ class GeneralizedGgufExporterTests(unittest.TestCase):
             snap = Path(tmp) / "model"
             make_hf_dir(
                 snap,
-                {"architectures": ["MistralForCausalLM"], "model_type": "mistral", "auto_map": {"AutoModel": "x.Y"}},
+                {
+                    "architectures": ["MistralForCausalLM"],
+                    "model_type": "mistral",
+                    "auto_map": {"AutoModel": "x.Y"},
+                },
                 {"model.embed_tokens.weight": ("BF16", [256, 256])},
             )
             with self.assertRaisesRegex(ValueError, "remote code"):
@@ -168,12 +172,24 @@ class GeneralizedHgnRecipeTests(unittest.TestCase):
         for arch, model_type, prefix in cases:
             with self.subTest(arch=arch):
                 tensors = {
-                    "model.embed_tokens.weight": Tensor("model.embed_tokens.weight", "m.safetensors", "BF16", (256, 256), 0),
-                    f"{prefix}.0.self_attn.q_proj.weight": Tensor(f"{prefix}.0.self_attn.q_proj.weight", "m.safetensors", "BF16", (256, 256), 0),
-                    f"{prefix}.0.mlp.down_proj.weight": Tensor(f"{prefix}.0.mlp.down_proj.weight", "m.safetensors", "BF16", (256, 256), 0),
-                    f"{prefix}.0.input_layernorm.weight": Tensor(f"{prefix}.0.input_layernorm.weight", "m.safetensors", "F32", (256,), 0),
-                    f"{prefix}.1.self_attn.q_proj.weight": Tensor(f"{prefix}.1.self_attn.q_proj.weight", "m.safetensors", "BF16", (256, 256), 0),
-                    f"{prefix}.1.ple.table": Tensor(f"{prefix}.1.ple.table", "m.safetensors", "I64", (16,), 0),
+                    "model.embed_tokens.weight": Tensor(
+                        "model.embed_tokens.weight", "m.safetensors", "BF16", (256, 256), 0
+                    ),
+                    f"{prefix}.0.self_attn.q_proj.weight": Tensor(
+                        f"{prefix}.0.self_attn.q_proj.weight", "m.safetensors", "BF16", (256, 256), 0
+                    ),
+                    f"{prefix}.0.mlp.down_proj.weight": Tensor(
+                        f"{prefix}.0.mlp.down_proj.weight", "m.safetensors", "BF16", (256, 256), 0
+                    ),
+                    f"{prefix}.0.input_layernorm.weight": Tensor(
+                        f"{prefix}.0.input_layernorm.weight", "m.safetensors", "F32", (256,), 0
+                    ),
+                    f"{prefix}.1.self_attn.q_proj.weight": Tensor(
+                        f"{prefix}.1.self_attn.q_proj.weight", "m.safetensors", "BF16", (256, 256), 0
+                    ),
+                    f"{prefix}.1.ple.table": Tensor(
+                        f"{prefix}.1.ple.table", "m.safetensors", "I64", (16,), 0
+                    ),
                 }
                 recipe = {
                     "schema": "brewery.layer-quant.v1",
@@ -194,7 +210,9 @@ class GeneralizedHgnRecipeTests(unittest.TestCase):
 
     def test_hgn_rejects_bad_geometry_and_unknown_overrides(self):
         tensors = {
-            "model.layers.0.self_attn.q_proj.weight": Tensor("model.layers.0.self_attn.q_proj.weight", "m.safetensors", "BF16", (64, 64), 0),
+            "model.layers.0.self_attn.q_proj.weight": Tensor(
+                "model.layers.0.self_attn.q_proj.weight", "m.safetensors", "BF16", (64, 64), 0
+            ),
         }
         config = {"architectures": ["MistralForCausalLM"], "model_type": "mistral"}
         recipe = {

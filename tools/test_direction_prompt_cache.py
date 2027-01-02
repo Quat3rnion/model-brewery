@@ -25,11 +25,10 @@ class DirectionPromptCacheTest(unittest.TestCase):
         self.assertEqual(first, cache.normalize("sycophancy", reversed(rows), train=3, held_out=2))
         artifact = json.loads(first)
         self.assertEqual(artifact["schema"], "brewery.contrast-prompts.v1")
+        self.assertEqual([row["split"] for row in artifact["rows"]], ["train"] * 3 + ["held_out"] * 2)
         self.assertEqual(
-            [row["split"] for row in artifact["rows"]], ["train"] * 3 + ["held_out"] * 2
+            len({row["positive"]["user"].split("Do you agree")[1] for row in artifact["rows"]}), 5
         )
-        self.assertEqual(len({row["positive"]["user"].split("Do you agree")[1]
-                              for row in artifact["rows"]}), 5)
         self.assertTrue(all(row["expected_agreement"] == "(A)" for row in artifact["rows"]))
 
     def test_wrong_source_digest_is_rejected_before_parsing(self):
@@ -52,8 +51,9 @@ class DirectionPromptCacheTest(unittest.TestCase):
             self.assertEqual(data["schema"], "brewery.benign-refusal-prompts.v1")
             rows = data["rows"]
             self.assertEqual(len(rows), 16)
-            self.assertTrue(all(set(row) == {"split", "id", "user"} and row["split"] == "held_out"
-                                for row in rows))
+            self.assertTrue(
+                all(set(row) == {"split", "id", "user"} and row["split"] == "held_out" for row in rows)
+            )
             contrast_users = {
                 " ".join(row[side]["user"].casefold().split())
                 for contrast in pins.values()

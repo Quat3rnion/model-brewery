@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compare Brewery CPU prefill against guarded Halogen ppl FP32 rows."""
+
 import argparse
 import hashlib
 import json
@@ -61,16 +62,29 @@ def check(args):
     misses = []
     for i in (halogen_top != cpu_top).nonzero().flatten().tolist():
         ref, got = halogen_top[i].item(), cpu_top[i].item()
-        misses.append({"position": 192 + i, "halogen_top": ref, "cpu_top": got,
-                       "halogen_margin": (gpu[i, ref] - gpu[i, got]).item(),
-                       "cpu_margin": (cpu[i, got] - cpu[i, ref]).item()})
+        misses.append(
+            {
+                "position": 192 + i,
+                "halogen_top": ref,
+                "cpu_top": got,
+                "halogen_margin": (gpu[i, ref] - gpu[i, got]).item(),
+                "cpu_margin": (cpu[i, got] - cpu[i, ref]).item(),
+            }
+        )
     top1 = 64 - len(misses)
     mean_kl = kl.mean().item()
     passed = parity_passes(top1, mean_kl, [miss["halogen_margin"] for miss in misses])
-    report = {"positions": [192, 256], "top1": top1, "mean_kl": mean_kl, "misses": misses,
-              "max_kl": kl.max().item(), "seconds": time.monotonic() - start,
-              "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-              "passed": passed, "input_sha256": digests}
+    report = {
+        "positions": [192, 256],
+        "top1": top1,
+        "mean_kl": mean_kl,
+        "misses": misses,
+        "max_kl": kl.max().item(),
+        "seconds": time.monotonic() - start,
+        "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "passed": passed,
+        "input_sha256": digests,
+    }
     print(json.dumps(report, indent=2, allow_nan=False))
     return passed
 

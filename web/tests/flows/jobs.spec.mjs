@@ -1,16 +1,38 @@
 import { test, expect } from './fixtures.mjs';
 import { scenario } from './mock/scenarios.mjs';
 import { libraryWeights } from './mock/library-weights.mjs';
-import { cancelling, failedCompare, historicalPrompt, hy4Conversion, hy4Plan, interruptedTransfer, inventory, tile } from './mock/jobs.mjs';
+import {
+  cancelling,
+  failedCompare,
+  historicalPrompt,
+  hy4Conversion,
+  hy4Plan,
+  interruptedTransfer,
+  inventory,
+  tile,
+} from './mock/jobs.mjs';
 
 const jobPath = (id) => `/api/jobs/${id}`;
 const setJob = (controller, job) => controller.respond('GET', jobPath(job.id), { json: job });
-const go = (page, id) => page.evaluate((jobId) => { location.hash = `#/jobs/${jobId}`; }, id);
+const go = (page, id) =>
+  page.evaluate((jobId) => {
+    location.hash = `#/jobs/${jobId}`;
+  }, id);
 
-test('Job detail clears a previous result before the new id resolves', async ({ page, controller }) => {
+test('Job detail clears a previous result before the new id resolves', async ({
+  page,
+  controller,
+}) => {
   controller.load('results');
   let release;
-  controller.respond('GET', jobPath('next-job'), () => new Promise((resolve) => { release = resolve; }));
+  controller.respond(
+    'GET',
+    jobPath('next-job'),
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
   await controller.open(page, 'jobs/transfer-result');
   await expect(page.getByText('Missing bytes fit in free space')).toBeVisible();
   try {
@@ -38,17 +60,29 @@ test('Inspection results support inventory and tile modes', async ({ page, contr
   setJob(controller, inventory);
   setJob(controller, tile);
   await controller.open(page, `jobs/${inventory.id}`);
-  await expect(page.getByRole('table', { name: 'Tensor inventory' }).getByText('blk.0.ffn_down.weight', { exact: true })).toBeVisible();
+  await expect(
+    page
+      .getByRole('table', { name: 'Tensor inventory' })
+      .getByText('blk.0.ffn_down.weight', { exact: true }),
+  ).toBeVisible();
   await go(page, tile.id);
   const result = page.getByRole('region', { name: 'Result' });
   await expect(result.getByText('Tile shape', { exact: true })).toBeVisible();
   await expect(result.getByText('blk.0.ffn_down.weight', { exact: true })).toBeVisible();
-  await expect(result.getByRole('link', { name: 'Open source in Weights' })).toHaveAttribute('href', '#/weights?source=gguf-a');
+  await expect(result.getByRole('link', { name: 'Open source in Weights' })).toHaveAttribute(
+    'href',
+    '#/weights?source=gguf-a',
+  );
 });
 
-test('Jobs filters by kind and links once per result with a distinct job name', async ({ page, controller }) => {
+test('Jobs filters by kind and links once per result with a distinct job name', async ({
+  page,
+  controller,
+}) => {
   const data = scenario('results');
-  controller.respond('GET', '/api/state', { json: { ...data, jobs: [...data.jobs, failedCompare] } });
+  controller.respond('GET', '/api/state', {
+    json: { ...data, jobs: [...data.jobs, failedCompare] },
+  });
   await controller.open(page, 'queue');
   const main = page.getByRole('main');
   await main.getByRole('combobox', { name: 'Job kind' }).selectOption('compare');
@@ -56,7 +90,9 @@ test('Jobs filters by kind and links once per result with a distinct job name', 
   const row = main.getByRole('listitem').filter({ hasText: '981c4194-104' });
   const link = row.getByRole('link', { name: /^Fixture GGUF.*Prompt comparison.*981c4194-104/ });
   await expect(link).toHaveAccessibleDescription(failedCompare.error);
-  await expect(main.getByRole('listitem').filter({ hasText: 'compare-result' }).getByRole('link')).toHaveCount(1);
+  await expect(
+    main.getByRole('listitem').filter({ hasText: 'compare-result' }).getByRole('link'),
+  ).toHaveCount(1);
 });
 
 test('Job detail shows progress when cancellation is pending', async ({ page, controller }) => {
@@ -64,61 +100,97 @@ test('Job detail shows progress when cancellation is pending', async ({ page, co
   await controller.open(page, `jobs/${cancelling.id}`);
   const main = page.getByRole('main');
   await expect(main.getByText('Cancelling', { exact: true }).first()).toBeVisible();
-  await expect(main.getByRole('progressbar', { name: 'Job progress' })).toHaveAttribute('aria-valuenow', '50');
+  await expect(main.getByRole('progressbar', { name: 'Job progress' })).toHaveAttribute(
+    'aria-valuenow',
+    '50',
+  );
   await expect(main.getByRole('button', { name: /Cancel job/ })).toHaveCount(0);
 });
 
-test('Failed comparison explains the fix and links to infrastructure settings', async ({ page, controller }) => {
+test('Failed comparison explains the fix and links to infrastructure settings', async ({
+  page,
+  controller,
+}) => {
   setJob(controller, failedCompare);
   await controller.open(page, `jobs/${failedCompare.id}`);
   const log = page.getByRole('region', { name: 'Event log' });
   await expect(log.getByText('Failed', { exact: true })).toBeVisible();
   await expect(log.getByText(/Failed · failed/i)).toHaveCount(0);
-  await expect(page.getByText('Free space on the host before you try again.', { exact: false })).toBeVisible();
-  await expect(page.getByRole('main').getByRole('link', { name: 'Infrastructure settings' })).toHaveAttribute('href', '#/settings/infrastructure?host=worker-a&section=policy');
+  await expect(
+    page.getByText('Free space on the host before you try again.', { exact: false }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('main').getByRole('link', { name: 'Infrastructure settings' }),
+  ).toHaveAttribute('href', '#/settings/infrastructure?host=worker-a&section=policy');
   expect(controller.requests('POST', '/api/jobs')).toHaveLength(0);
 });
 
 for (const [error, label, href] of [
-  ['Target disk space is insufficient; check free space and the configured reserve', 'Infrastructure settings', '#/settings/infrastructure?host=worker-b&section=policy'],
+  [
+    'Target disk space is insufficient; check free space and the configured reserve',
+    'Infrastructure settings',
+    '#/settings/infrastructure?host=worker-b&section=policy',
+  ],
   ['SafeTensors immutable publication could not be verified', 'Weights', '#/weights'],
-]) test(`Job detail links to a fix for: ${error}`, async ({ page, controller }) => {
-  setJob(controller, { ...failedCompare, error, host: 'worker-b' });
-  await controller.open(page, `jobs/${failedCompare.id}`);
-  await expect(page.getByText(error, { exact: true })).toBeVisible();
-  const link = page.getByRole('main').getByRole('link', { name: label, exact: true });
-  await expect(link).toHaveAttribute('href', href);
-  await link.press('Enter');
-  if (label === 'Infrastructure settings') {
-    await expect(page.getByLabel('Defined host')).toHaveValue('worker-b');
-    await expect(page.getByRole('heading', { name: 'Admission and resource limits' })).toBeFocused();
-  } else {
-    await expect(page.getByRole('heading', { name: 'Weight edits', exact: true })).toBeFocused();
-  }
-});
+])
+  test(`Job detail links to a fix for: ${error}`, async ({ page, controller }) => {
+    setJob(controller, { ...failedCompare, error, host: 'worker-b' });
+    await controller.open(page, `jobs/${failedCompare.id}`);
+    await expect(page.getByText(error, { exact: true })).toBeVisible();
+    const link = page.getByRole('main').getByRole('link', { name: label, exact: true });
+    await expect(link).toHaveAttribute('href', href);
+    await link.press('Enter');
+    if (label === 'Infrastructure settings') {
+      await expect(page.getByLabel('Defined host')).toHaveValue('worker-b');
+      await expect(
+        page.getByRole('heading', { name: 'Admission and resource limits' }),
+      ).toBeFocused();
+    } else {
+      await expect(page.getByRole('heading', { name: 'Weight edits', exact: true })).toBeFocused();
+    }
+  });
 
-test('A delayed Infrastructure fix destination does not take focus after the operator moves it', async ({ page, controller }) => {
+test('A delayed Infrastructure fix destination does not take focus after the operator moves it', async ({
+  page,
+  controller,
+}) => {
   setJob(controller, failedCompare);
   let release;
-  const held = new Promise(resolve => { release = resolve; });
-  await page.route('**/api/admin/state', async route => {
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/api/admin/state', async (route) => {
     const result = await route.fetch();
     await held;
     await route.fulfill({ response: result });
   });
   await controller.open(page, `jobs/${failedCompare.id}`);
   try {
-    await page.getByRole('main').getByRole('link', { name: 'Infrastructure settings' }).press('Enter');
-    await expect(page.getByRole('heading', { name: 'Admission and resource limits' })).toHaveCount(0);
-    const other = page.getByRole('navigation', { name: 'Sections' }).getByRole('link', { name: 'Library', exact: true });
+    await page
+      .getByRole('main')
+      .getByRole('link', { name: 'Infrastructure settings' })
+      .press('Enter');
+    await expect(page.getByRole('heading', { name: 'Admission and resource limits' })).toHaveCount(
+      0,
+    );
+    const other = page
+      .getByRole('navigation', { name: 'Sections' })
+      .getByRole('link', { name: 'Library', exact: true });
     await other.focus();
     release();
-    await expect(page.getByRole('heading', { name: 'Admission and resource limits' })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'Admission and resource limits' }),
+    ).toBeVisible();
     await expect(other).toBeFocused();
-  } finally { release(); }
+  } finally {
+    release();
+  }
 });
 
-test('Job detail distinguishes the submitted prompt from the current Library text', async ({ page, controller }) => {
+test('Job detail distinguishes the submitted prompt from the current Library text', async ({
+  page,
+  controller,
+}) => {
   libraryWeights(controller);
   const submitted = { ...historicalPrompt, prompt_id: 'editable', prompt_text: 'Original text.' };
   setJob(controller, submitted);
@@ -129,19 +201,29 @@ test('Job detail distinguishes the submitted prompt from the current Library tex
   await page.getByRole('button', { name: 'Edit prompt' }).click();
   await page.getByLabel('Prompt text').fill('Updated Library text.');
   await page.getByRole('button', { name: 'Save changes' }).click();
-  await expect(page.getByRole('button', { name: /Original prompt Updated Library text/ })).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: /Original prompt Updated Library text/ }),
+  ).toBeVisible();
   await go(page, submitted.id);
   const request = page.getByRole('region', { name: 'Request' });
   await expect(request.getByText(submitted.prompt_text)).toBeVisible();
   await expect(request.getByText('Updated Library text.')).toHaveCount(0);
   await go(page, legacy.id);
   await expect(request.getByText('Updated Library text.')).toBeVisible();
-  await expect(request.getByText('Current saved prompt. The text may have changed after this job ran.')).toBeVisible();
+  await expect(
+    request.getByText('Current saved prompt. The text may have changed after this job ran.'),
+  ).toBeVisible();
 });
 
-test('Compare queues only on explicit activation, not Enter in a numeric field', async ({ page, controller }) => {
+test('Compare queues only on explicit activation, not Enter in a numeric field', async ({
+  page,
+  controller,
+}) => {
   await controller.open(page, 'compare');
-  for (const [label, name] of [['Model A', /^Fixture GGUF GGUF model/], ['Model B', /^Fixture GGUF copy/]]) {
+  for (const [label, name] of [
+    ['Model A', /^Fixture GGUF GGUF model/],
+    ['Model B', /^Fixture GGUF copy/],
+  ]) {
     await page.getByRole('combobox', { name: label }).click();
     await page.getByRole('option', { name }).click();
   }
@@ -162,7 +244,10 @@ test('Compare queues only on explicit activation, not Enter in a numeric field',
   await expect.poll(() => controller.requests('POST', '/api/jobs').length).toBe(1);
 });
 
-test('Hy4 plan and conversion explain their evidence and link a registered output', async ({ page, controller }) => {
+test('Hy4 plan and conversion explain their evidence and link a registered output', async ({
+  page,
+  controller,
+}) => {
   setJob(controller, hy4Plan);
   setJob(controller, hy4Conversion);
   await controller.open(page, `jobs/${hy4Plan.id}`);
@@ -172,10 +257,16 @@ test('Hy4 plan and conversion explain their evidence and link a registered outpu
   await expect(result.getByText('Not release-qualified', { exact: true })).toBeVisible();
   await go(page, hy4Conversion.id);
   await expect(result.getByText('The result does not show that the model can run.')).toBeVisible();
-  await expect(result.getByRole('link', { name: 'View in Library' })).toHaveAttribute('href', '#/library?entry=gguf-a');
+  await expect(result.getByRole('link', { name: 'View in Library' })).toHaveAttribute(
+    'href',
+    '#/library?entry=gguf-a',
+  );
 });
 
-test('A verified conversion requires an explicit Library registration action', async ({ page, controller }) => {
+test('A verified conversion requires an explicit Library registration action', async ({
+  page,
+  controller,
+}) => {
   const output = { ...hy4Conversion.result.artifact, path: '/fixtures/new-output.gguf' };
   setJob(controller, { ...hy4Conversion, result: { ...hy4Conversion.result, artifact: output } });
   await controller.open(page, `jobs/${hy4Conversion.id}`);
@@ -190,18 +281,30 @@ test('A verified conversion requires an explicit Library registration action', a
   await expect(page.getByText('Not release-qualified', { exact: true })).toBeVisible();
 });
 
-test('An interrupted transfer explains that partial outputs are excluded', async ({ page, controller }) => {
+test('An interrupted transfer explains that partial outputs are excluded', async ({
+  page,
+  controller,
+}) => {
   setJob(controller, interruptedTransfer);
   await controller.open(page, `jobs/${interruptedTransfer.id}`);
-  await expect(page.getByText(/The controller lost this job.*Partial outputs are excluded/)).toBeVisible();
+  await expect(
+    page.getByText(/The controller lost this job.*Partial outputs are excluded/),
+  ).toBeVisible();
   expect(controller.requests('POST', '/api/jobs')).toHaveLength(0);
 });
 
-test('Transfers keeps entry names readable at narrow widths and hides ineligible destinations', async ({ page, controller }) => {
+test('Transfers keeps entry names readable at narrow widths and hides ineligible destinations', async ({
+  page,
+  controller,
+}) => {
   const data = scenario('live-shaped');
   const name = 'Pinned BF16 source with a very long file name (local-model-worker)';
   data.models[0].name = name;
-  data.hosts.push({ id: 'worker-c', name: 'Worker C', capabilities: { transfer: false, transfer_preview: false } });
+  data.hosts.push({
+    id: 'worker-c',
+    name: 'Worker C',
+    capabilities: { transfer: false, transfer_preview: false },
+  });
   controller.respond('GET', '/api/state', { json: data });
   await controller.open(page, 'transfers');
   await page.getByRole('combobox', { name: 'Destination host' }).click();
@@ -210,27 +313,42 @@ test('Transfers keeps entry names readable at narrow widths and hides ineligible
   const entry = page.getByText(name, { exact: true });
   await expect(entry).toBeVisible();
   expect(await entry.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
-  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize().width);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+    page.viewportSize().width,
+  );
 });
 
-test('When Compare has no eligible host, reports can still be opened locally', async ({ page, controller }) => {
+test('When Compare has no eligible host, reports can still be opened locally', async ({
+  page,
+  controller,
+}) => {
   controller.load('capabilities-off');
   await controller.open(page, 'compare');
   await expect(page.getByRole('region', { name: 'Setup required' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Queue comparison' })).toHaveCount(0);
   await page.getByLabel('Report files (JSON)').setInputFiles({
-    name: 'invalid.json', mimeType: 'application/json', buffer: Buffer.from('not json'),
+    name: 'invalid.json',
+    mimeType: 'application/json',
+    buffer: Buffer.from('not json'),
   });
-  await expect(page.getByRole('region', { name: 'Not opened invalid.json' }).getByRole('alert')).toBeVisible();
+  await expect(
+    page.getByRole('region', { name: 'Not opened invalid.json' }).getByRole('alert'),
+  ).toBeVisible();
   expect(controller.requests().filter(({ method }) => method !== 'GET')).toEqual([]);
 });
 
-test('Older controllers without an eligibility snapshot still gate unavailable workflows', async ({ page, controller }) => {
+test('Older controllers without an eligibility snapshot still gate unavailable workflows', async ({
+  page,
+  controller,
+}) => {
   const { eligibility, ...data } = scenario('capabilities-off');
   controller.respond('GET', '/api/state', { json: data });
   await controller.open(page, 'compare');
   const setup = page.getByRole('region', { name: 'Setup required' });
-  await expect(setup.getByRole('link', { name: /Worker A.*compare/i })).toHaveAttribute('href', '#/settings/infrastructure?host=worker-a&section=policy');
+  await expect(setup.getByRole('link', { name: /Worker A.*compare/i })).toHaveAttribute(
+    'href',
+    '#/settings/infrastructure?host=worker-a&section=policy',
+  );
   await expect(page.getByRole('combobox', { name: 'Model A' })).toHaveCount(0);
   await page.getByRole('link', { name: 'Transfers', exact: true }).click();
   await expect(setup).toBeVisible();

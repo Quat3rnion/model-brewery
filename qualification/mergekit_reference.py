@@ -32,14 +32,17 @@ def reference():
         if name == "linear":
             merged = get(name).merge_batch(
                 TensorBatch(tuple(t.unsqueeze(0) for t in tensors[1:])),
-                weight=torch.tensor([[0.5, 2.0]]), normalize=True,
+                weight=torch.tensor([[0.5, 2.0]]),
+                normalize=True,
             )[0]
         else:
             merged = get(name).merge_group(
                 TensorGroup.from_tensors(tensors, base_index=0),
                 weight={1: 0.5, 2: 2.0},
                 density={1: 0.4, 2: 0.4} if name == "ties" else {1: 1.0, 2: 1.0},
-                normalize=name == "ties", rescale=name.startswith("dare"), int8_mask=False,
+                normalize=name == "ties",
+                rescale=name.startswith("dare"),
+                int8_mask=False,
                 **{"lambda": 1.0},
             )
         values = merged.tolist()

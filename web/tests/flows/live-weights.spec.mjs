@@ -13,14 +13,21 @@ async function scan(page, info) {
       contentType: 'application/json',
     });
   }
-  expect(violations.flatMap(({ id, nodes }) => nodes.map(({ target }) => ({ id, target })))).toEqual([]);
+  expect(
+    violations.flatMap(({ id, nodes }) => nodes.map(({ target }) => ({ id, target }))),
+  ).toEqual([]);
 }
 
-test('Attach to cached Halogen container blocks self-edit submission with visible reason', async ({ page, controller }, info) => {
+test('Attach to cached Halogen container blocks self-edit submission with visible reason', async ({
+  page,
+  controller,
+}, info) => {
   controller.load('live-cached');
   await controller.open(page, 'live');
   const main = page.getByRole('main');
-  await expect(main.getByRole('heading', { level: 1, name: 'Live weights', exact: true })).toBeVisible();
+  await expect(
+    main.getByRole('heading', { level: 1, name: 'Live weights', exact: true }),
+  ).toBeVisible();
   await expect(main.getByText('not release-qualified', { exact: false }).first()).toBeVisible();
 
   await page.getByRole('button', { name: 'Discover containers' }).click();
@@ -30,7 +37,9 @@ test('Attach to cached Halogen container blocks self-edit submission with visibl
   await expect(page.getByText('HALOGEN_PROMPT_CACHE=1', { exact: false }).first()).toBeVisible();
   const startButton = page.getByRole('button', { name: 'Start self-edit run' });
   await expect(startButton).toBeDisabled();
-  await expect(main.getByText('restart with HALOGEN_PROMPT_CACHE=0', { exact: false }).first()).toBeVisible();
+  await expect(
+    main.getByText('restart with HALOGEN_PROMPT_CACHE=0', { exact: false }).first(),
+  ).toBeVisible();
 
   // Verify inline Confirm is required for Restore all and Detach / Stop.
   await page.getByRole('button', { name: 'Restore all' }).click();
@@ -46,18 +55,25 @@ test('Attach to cached Halogen container blocks self-edit submission with visibl
   await scan(page, info);
 });
 
-test('Launch isolated Loom session, run self-edit, view rollback and scorecard, and confirm export', async ({ page, controller }, info) => {
+test('Launch isolated Loom session, run self-edit, view rollback and scorecard, and confirm export', async ({
+  page,
+  controller,
+}, info) => {
   controller.load('live-isolated');
   await controller.open(page, 'live');
   const main = page.getByRole('main');
-  await expect(main.getByRole('heading', { level: 1, name: 'Live weights', exact: true })).toBeVisible();
+  await expect(
+    main.getByRole('heading', { level: 1, name: 'Live weights', exact: true }),
+  ).toBeVisible();
 
   await page.getByLabel('Launch isolated container').check();
   await page.getByLabel('Checkpoint path').fill('/fixtures/sample.loom');
   await page.getByRole('button', { name: 'Launch isolated session' }).click();
   await expect(page.getByText('/fixtures/sample.loom')).toBeVisible();
 
-  await page.getByLabel('Goal').fill('Improve target arithmetic accuracy without hurting neighbors.');
+  await page
+    .getByLabel('Goal')
+    .fill('Improve target arithmetic accuracy without hurting neighbors.');
   await page.getByRole('button', { name: 'Start self-edit run' }).click();
 
   await expect(main.getByText('auto_rollback (restored)')).toBeVisible();
@@ -72,7 +88,9 @@ test('Launch isolated Loom session, run self-edit, view rollback and scorecard, 
   // Check Quick Tensor Read & Ask disclosure.
   await main.getByText('Quick tensor read and ask', { exact: true }).click();
   await page.getByRole('button', { name: 'List tensors' }).click();
-  await expect(main.getByRole('button', { name: 'model.layers.0.mlp.down_proj.weight' })).toBeVisible();
+  await expect(
+    main.getByRole('button', { name: 'model.layers.0.mlp.down_proj.weight' }),
+  ).toBeVisible();
   await page.getByRole('button', { name: 'Read slice' }).click();
   await expect(main.getByText('0.125')).toBeVisible();
   await page.getByLabel('Greedy prompt').fill('What is 2 + 2?');
@@ -86,7 +104,9 @@ test('Launch isolated Loom session, run self-edit, view rollback and scorecard, 
   expect(controller.requests('POST', '/api/live/sessions/live-iso-1/export')).toHaveLength(0);
   await page.getByRole('button', { name: 'Confirm export' }).click();
 
-  await expect(main.getByText('Exported to /fixtures/sample-edited.loom', { exact: false })).toBeVisible();
+  await expect(
+    main.getByText('Exported to /fixtures/sample-edited.loom', { exact: false }),
+  ).toBeVisible();
   const exports = controller.requests('POST', '/api/live/sessions/live-iso-1/export');
   expect(exports).toHaveLength(1);
   expect(exports[0].body).toMatchObject({
@@ -139,16 +159,22 @@ test('Launch isolated Loom session, run self-edit, view rollback and scorecard, 
   });
   await expect(main.getByText('/fixtures/second.loom')).toBeVisible();
   await expect(main.getByText('No self-edit run selected yet.', { exact: false })).toBeVisible();
-  await expect(main.getByRole('button', { name: 'model.layers.0.mlp.down_proj.weight' })).toHaveCount(0);
+  await expect(
+    main.getByRole('button', { name: 'model.layers.0.mlp.down_proj.weight' }),
+  ).toHaveCount(0);
   await expect(main.getByText('0.125')).toHaveCount(0);
   await expect(main.getByText('4 (fixture greedy reply)')).toHaveCount(0);
-  await expect(main.getByText('Exported to /fixtures/sample-edited.loom', { exact: false })).toHaveCount(0);
+  await expect(
+    main.getByText('Exported to /fixtures/sample-edited.loom', { exact: false }),
+  ).toHaveCount(0);
   await expect(page.getByLabel('Tensor name')).toHaveValue('');
 
   await page.getByLabel('New output path').fill('/fixtures/second-edited.loom');
   await page.getByRole('button', { name: 'Export checkpoint' }).click();
   await page.getByRole('button', { name: 'Confirm export' }).click();
-  await expect(main.getByText('Exported to /fixtures/second-edited.loom', { exact: false })).toBeVisible();
+  await expect(
+    main.getByText('Exported to /fixtures/second-edited.loom', { exact: false }),
+  ).toBeVisible();
   const secondExports = controller.requests('POST', '/api/live/sessions/live-iso-2/export');
   expect(secondExports).toHaveLength(1);
   expect(secondExports[0].body).toEqual({ output_path: '/fixtures/second-edited.loom' });

@@ -1,4 +1,5 @@
 """Verify a pinned, reproducible install and the real helper sandbox."""
+
 import argparse
 import hashlib
 import json
@@ -19,8 +20,7 @@ ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 
 
 def command(args, *, cwd=None, env=ENV, ok=True, pass_fds=(), error=None):
-    p = subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True,
-                       timeout=25, pass_fds=pass_fds)
+    p = subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True, timeout=25, pass_fds=pass_fds)
     require((p.returncode == 0) == ok, (args, p.returncode, p.stderr))
     require(error is None or error in p.stderr, (args, p.stderr))
     return p.stdout.strip()
@@ -28,6 +28,7 @@ def command(args, *, cwd=None, env=ENV, ok=True, pass_fds=(), error=None):
 
 def editor_archive_smoke(runtime, binaries, manifest, evidence):
     import shutil
+
     worker, engine = ("brewery-worker", "brewery-engine")
     for name in (worker, engine):
         shutil.copyfile(binaries / name, runtime / name)
@@ -37,9 +38,23 @@ def editor_archive_smoke(runtime, binaries, manifest, evidence):
             digests[name] = hashlib.file_digest(stream, "sha256").hexdigest()
 
     def archive(dest, digest=digests[worker], ok=True):
-        return command([*PACKAGER, "editor-archive", "--bin-dir", runtime, "--output", dest,
-                        "--worker-sha256", digest, "--engine-sha256", digests[engine],
-                        "--runtime-sha256", manifest], ok=ok)
+        return command(
+            [
+                *PACKAGER,
+                "editor-archive",
+                "--bin-dir",
+                runtime,
+                "--output",
+                dest,
+                "--worker-sha256",
+                digest,
+                "--engine-sha256",
+                digests[engine],
+                "--runtime-sha256",
+                manifest,
+            ],
+            ok=ok,
+        )
 
     first = evidence / "editor-first.tar"
     second = evidence / "editor-second.tar"
@@ -70,8 +85,9 @@ def pinned_source_smoke(edit, root):
     source.write_bytes(original)
     digest = hashlib.sha256(original).hexdigest()
     manifest = work / "source-manifest.json"
-    save(manifest, [{"path": source.name, "bytes": len(original),
-                     "sha256": digest, "chunk_sha256": [digest]}])
+    save(
+        manifest, [{"path": source.name, "bytes": len(original), "sha256": digest, "chunk_sha256": [digest]}]
+    )
     fixture = "/weight-source/source.safetensors"
     pin = ["--source-sha256", digest]
     proof = ["--source-manifest", manifest]
@@ -83,8 +99,12 @@ def pinned_source_smoke(edit, root):
         source.write_bytes(original[:-4] + struct.pack("<f", 6))
 
         def run(rest, leaf=source.name, member_fd=fd, **kwargs):
-            return command([edit, "--pinned-safetensors", "1", str(member_fd), leaf, "--", *rest],
-                           cwd=work, pass_fds=(member_fd,), **kwargs)
+            return command(
+                [edit, "--pinned-safetensors", "1", str(member_fd), leaf, "--", *rest],
+                cwd=work,
+                pass_fds=(member_fd,),
+                **kwargs,
+            )
 
         require(json.loads(run(args))["value"] == 7)
         run(args, leaf="../original.safetensors", ok=False)
@@ -95,8 +115,7 @@ def pinned_source_smoke(edit, root):
         finally:
             os.close(writable)
 
-        save(work / "request.json", [{"tensor": "layer.weight", "index": [0],
-                                      "op": "set", "value": 8}])
+        save(work / "request.json", [{"tensor": "layer.weight", "index": [0], "op": "set", "value": 8}])
         proposal = json.loads(run(["propose", fixture, "request.json", *pin, *proof]))
         save(work / "proposal.json", proposal)
         apply = ["apply", fixture, "proposal.json"]
@@ -132,28 +151,77 @@ def confined_source_smoke(release, changed_release, root):
     # Match the Hy4 service confinement, including an exact read-only model
     # member and no /usr/bin/sh or nested bubblewrap.
     sandbox = [
-        "/usr/bin/bwrap", "--unshare-user", "--unshare-all", "--disable-userns", "--cap-drop", "ALL",
-        "--die-with-parent", "--new-session", "--clearenv", "--ro-bind", "/usr/lib", "/usr/lib",
-        "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
-        "--ro-bind", Path("/usr/bin/python3").resolve(), "/usr/bin/python3",
-        "--proc", "/proc", "--remount-ro", "/proc",
-        "--dev-bind", "/dev/null", "/dev/null", "--dev-bind", "/dev/urandom", "/dev/urandom",
-        "--ro-bind", release, release, "--ro-bind", changed_release, changed_release,
-        "--ro-bind", original, original, "--bind", state, state, "--chdir", work,
-        "--remount-ro", "/", "--",
+        "/usr/bin/bwrap",
+        "--unshare-user",
+        "--unshare-all",
+        "--disable-userns",
+        "--cap-drop",
+        "ALL",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--ro-bind",
+        "/usr/lib",
+        "/usr/lib",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib",
+        "/lib64",
+        "--ro-bind",
+        Path("/usr/bin/python3").resolve(),
+        "/usr/bin/python3",
+        "--proc",
+        "/proc",
+        "--remount-ro",
+        "/proc",
+        "--dev-bind",
+        "/dev/null",
+        "/dev/null",
+        "--dev-bind",
+        "/dev/urandom",
+        "/dev/urandom",
+        "--ro-bind",
+        release,
+        release,
+        "--ro-bind",
+        changed_release,
+        changed_release,
+        "--ro-bind",
+        original,
+        original,
+        "--bind",
+        state,
+        state,
+        "--chdir",
+        work,
+        "--remount-ro",
+        "/",
+        "--",
     ]
 
     def run(args, **kwargs):
         return command([*sandbox, edit, *args], **kwargs)
 
     status = json.loads(run(["--capabilities"]))
-    require(status == {"schema": "brewery.weight-runtime.v1",
-                      "jobs": ["weight_inspect", "weight_propose", "weight_apply"],
-                      "formats": ["safetensors", "hf"], "visual": True,
-                      "packed": False, "proof_source_fds": False})
+    require(
+        status
+        == {
+            "schema": "brewery.weight-runtime.v1",
+            "jobs": ["weight_inspect", "weight_propose", "weight_apply"],
+            "formats": ["safetensors", "hf"],
+            "visual": True,
+            "packed": False,
+            "proof_source_fds": False,
+        }
+    )
     command([edit, "--capabilities"], ok=False, error="requires the restricted worker sandbox")
-    command([*sandbox, changed_release / name, "--capabilities"], ok=False,
-            error="weight runtime file does not match manifest: weight_edit.py")
+    command(
+        [*sandbox, changed_release / name, "--capabilities"],
+        ok=False,
+        error="weight runtime file does not match manifest: weight_edit.py",
+    )
     pin = ["--source-sha256", digest]
     proof = ["--source-manifest", manifest]
     inspect = [*pin, "--tensor=layer.weight", "--index=[0]", *proof]
@@ -164,8 +232,7 @@ def confined_source_smoke(release, changed_release, root):
     run(["inspect", source.name, *inspect], ok=False)
     source.unlink()
     source.write_bytes(sample)
-    save(work / "request.json", [{"tensor": "layer.weight", "index": [0],
-                                  "op": "set", "value": 8}])
+    save(work / "request.json", [{"tensor": "layer.weight", "index": [0], "op": "set", "value": 8}])
     proposal = json.loads(run(["propose", source.name, "request.json", *pin, *proof]))
     save(work / "proposal.json", proposal)
     output = work / "output.safetensors"
@@ -188,8 +255,10 @@ def main():
     pin = command([*PACKAGER, "fingerprint", *dependencies])
 
     def install(path, fingerprint, ok=True):
-        return command([*PACKAGER, "install", *dependencies, "--bin-dir", path,
-                        "--dependency-sha256", fingerprint], ok=ok)
+        return command(
+            [*PACKAGER, "install", *dependencies, "--bin-dir", path, "--dependency-sha256", fingerprint],
+            ok=ok,
+        )
 
     a, b = root / "release-a", root / "release-b"
     for path in (a, b):
@@ -207,9 +276,17 @@ def main():
     expectations = {edit: ["weight_inspect", "weight_propose", "weight_apply"], tune: ["weight_tune"]}
     for path, jobs in expectations.items():
         status = json.loads(command([path, "--capabilities"]))
-        require(status == {"schema": "brewery.weight-runtime.v1", "jobs": jobs,
-                          "formats": ["gguf", "hgn", "safetensors", "hf"], "visual": True,
-                          "packed": True, "proof_source_fds": True})
+        require(
+            status
+            == {
+                "schema": "brewery.weight-runtime.v1",
+                "jobs": jobs,
+                "formats": ["gguf", "hgn", "safetensors", "hf"],
+                "visual": True,
+                "packed": True,
+                "proof_source_fds": True,
+            }
+        )
 
     work = root / ".weight-gguf-smoke"
     work.mkdir()
@@ -217,8 +294,15 @@ def main():
     original = matrix((1, 2, 3, 4))
     source.write_bytes(original)
     digest = checksum(source)
-    tile = ["tile", source.name, "--source-sha256", digest, f"--tensor={TENSOR}",
-            "--origin=[0,0]", "--shape=[2,2]"]
+    tile = [
+        "tile",
+        source.name,
+        "--source-sha256",
+        digest,
+        f"--tensor={TENSOR}",
+        "--origin=[0,0]",
+        "--shape=[2,2]",
+    ]
     require(json.loads(command([edit, *tile], cwd=work))["values"] == [[1, 2], [3, 4]])
     command([edit, *tile], cwd=root, ok=False)
 
@@ -230,9 +314,20 @@ def main():
     save(private, heldout)
     held = work / "held-out.json"
     held.symlink_to(private)
-    tune_args = [tune, source.name, "--source-sha256", digest, f"--tensor={TENSOR}",
-                 "--indices=[[0,0],[1,1]]", "--calibration", "calibration.json",
-                 "--held-out", held.name, "--max-update", "1"]
+    tune_args = [
+        tune,
+        source.name,
+        "--source-sha256",
+        digest,
+        f"--tensor={TENSOR}",
+        "--indices=[[0,0],[1,1]]",
+        "--calibration",
+        "calibration.json",
+        "--held-out",
+        held.name,
+        "--max-update",
+        "1",
+    ]
     env = {**ENV, "HF_TOKEN": "synthetic-not-a-token", "HF_HOME": str(root), "PYTHONPATH": str(root)}
     command(tune_args, cwd=work, env=env, ok=False)
     held.unlink()
@@ -247,10 +342,20 @@ def main():
     tampered.write_text("raise RuntimeError('untrusted helper loaded')\n")
     command([b / edit.name, "--capabilities"], ok=False)
     confined_source_smoke(a, b, root)
-    print(json.dumps({"dependency_sha256": pin, "manifest_sha256": manifest,
-                      "reproducible": True, "tamper_rejected": True, "outside_source_rejected": True,
-                      "readonly_pinned_member": True, "pinned_apply_no_clobber": True,
-                      "hy4_confined_edit": True}))
+    print(
+        json.dumps(
+            {
+                "dependency_sha256": pin,
+                "manifest_sha256": manifest,
+                "reproducible": True,
+                "tamper_rejected": True,
+                "outside_source_rejected": True,
+                "readonly_pinned_member": True,
+                "pinned_apply_no_clobber": True,
+                "hy4_confined_edit": True,
+            }
+        )
+    )
 
 
 if __name__ == "__main__":

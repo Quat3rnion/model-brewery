@@ -20,9 +20,12 @@ def call(*args):
 
 def circuit(program, directory):
     call("compile", program, directory)
-    rows = json.loads(subprocess.check_output(
-        [sys.executable, "-B", CLI.with_name("interp_benchmark.py"), "circuit", directory], text=True,
-    ))
+    rows = json.loads(
+        subprocess.check_output(
+            [sys.executable, "-B", CLI.with_name("interp_benchmark.py"), "circuit", directory],
+            text=True,
+        )
+    )
     return {row["method"]: row for row in rows}
 
 
@@ -77,8 +80,10 @@ class ReferenceTraceTest(unittest.TestCase):
         for field in ("precision", "recall", "roc_auc"):
             self.assertEqual(attribution[field], 0.7)  # Three of six tied, three spots left.
             self.assertEqual(activation[field], 1)
-        saturated = {(s["layer"], s["role"]): s["patched_delta"]
-                     for s in attribution["zero_attribution_sites_with_patch_effect"]}
+        saturated = {
+            (s["layer"], s["role"]): s["patched_delta"]
+            for s in attribution["zero_attribution_sites_with_patch_effect"]
+        }
         self.assertEqual(set(saturated), {(0, "ffn_out"), (1, "ffn_out"), (2, "head_out")})
         for delta in saturated.values():
             self.assertAlmostEqual(delta, 2, places=4)
@@ -91,9 +96,11 @@ class ReferenceTraceTest(unittest.TestCase):
         attribution, activation = (rows[name] for name in ("attribution_patching", "activation_patching"))
         self.assertEqual(activation["sites"], 3)
         self.assertEqual(activation["compiler_sites"], 2)
-        negative, = [s for s in activation["ranking"] if not s["compiler_site"]]
-        self.assertEqual((negative["layer"], negative["role"], negative["head"], negative["patched_delta"]),
-                         (0, "head_out", 1, 0))
+        (negative,) = [s for s in activation["ranking"] if not s["compiler_site"]]
+        self.assertEqual(
+            (negative["layer"], negative["role"], negative["head"], negative["patched_delta"]),
+            (0, "head_out", 1, 0),
+        )
         for field in ("precision", "recall", "roc_auc"):
             self.assertEqual(attribution[field], 0.75)  # One true and one false site tied for last spot.
             self.assertEqual(activation[field], 1)
@@ -105,26 +112,31 @@ class ReferenceTraceTest(unittest.TestCase):
             truth = json.loads((model / "ground-truth.v1.json").read_text())
             self.assertEqual(truth["output_variable"], "parity")
             parity = next(op for op in truth["operations"] if op["label"] == "parity")
-            self.assertEqual([(s["layer"], s["role"]) for s in parity["sites"]],
-                             [(layer, "ffn_out") for layer in range(7)])
+            self.assertEqual(
+                [(s["layer"], s["role"]) for s in parity["sites"]], [(layer, "ffn_out") for layer in range(7)]
+            )
             self.assertEqual(call("trace", model, "[1,0,1,0]", model / "trace")["output"], [1, 1, 0, 0])
 
     def test_saved_circuit_rows_match_this_runner(self):
         """The controller serves the saved file as fact, so tie it to its runner."""
-        saved = json.loads((Path(__file__).resolve().parents[1]
-                            / "qualification/interp_benchmark.v1.json").read_text())
+        saved = json.loads(
+            (Path(__file__).resolve().parents[1] / "qualification/interp_benchmark.v1.json").read_text()
+        )
         hashes = {row["program"]: row["model_sha256"] for row in saved["models"]}
         for program in ("sort", "histogram", "alta_parity_relative", "histogram_padded"):
             with self.subTest(program), tempfile.TemporaryDirectory() as tmp:
                 fresh = circuit(program, Path(tmp))
-                rows = {row["method"]: row for row in saved["methods"]["x5"]
-                        if row["program"] == program}
+                rows = {row["method"]: row for row in saved["methods"]["x5"] if row["program"] == program}
                 self.assertEqual(set(rows), set(fresh))
-                self.assertEqual(hashlib.sha256((Path(tmp) / "model.safetensors").read_bytes()).hexdigest(),
-                                 hashes[program])
+                self.assertEqual(
+                    hashlib.sha256((Path(tmp) / "model.safetensors").read_bytes()).hexdigest(),
+                    hashes[program],
+                )
                 for method, row in rows.items():
-                    self.assert_close({k: v for k, v in row.items() if k != "trace_sha256"},
-                                      {k: v for k, v in fresh[method].items() if k != "trace_sha256"})
+                    self.assert_close(
+                        {k: v for k, v in row.items() if k != "trace_sha256"},
+                        {k: v for k, v in fresh[method].items() if k != "trace_sha256"},
+                    )
 
     def assert_close(self, saved, fresh):
         if isinstance(saved, dict):

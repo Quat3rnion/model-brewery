@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Export selected live controller jobs and run the release evidence checker."""
+
 import argparse
 from http.client import HTTPException
 import ipaddress
@@ -27,9 +28,13 @@ def controller_url(value):
     try:
         url = urlsplit(value)
         if (
-            url.scheme != "http" or url.path not in ("", "/") or url.query
-            or url.fragment or url.username is not None
-            or not ipaddress.ip_address(url.hostname).is_loopback or not url.port
+            url.scheme != "http"
+            or url.path not in ("", "/")
+            or url.query
+            or url.fragment
+            or url.username is not None
+            or not ipaddress.ip_address(url.hostname).is_loopback
+            or not url.port
         ):
             raise ValueError
     except (ValueError, TypeError):
@@ -75,14 +80,29 @@ def main(argv=None):
     parser.add_argument("--exports", type=Path, required=True, help="directory for fresh API snapshots")
     parser.add_argument("--artifacts", type=Path, help="checker artifact directory, organized by job ID")
     parser.add_argument("--baseline-job-id", type=job_id, help="selected baseline job (also fetched)")
-    parser.add_argument("--row", type=row, action="append", default=[], metavar="TARGET/PROFILE=JOB_ID",
-                        help="requested matrix row and selected conversion job (repeatable)")
-    parser.add_argument("job_ids", metavar="JOB_ID", type=job_id, nargs="*",
-                        help="selected verify, transfer, generate and evaluate jobs")
+    parser.add_argument(
+        "--row",
+        type=row,
+        action="append",
+        default=[],
+        metavar="TARGET/PROFILE=JOB_ID",
+        help="requested matrix row and selected conversion job (repeatable)",
+    )
+    parser.add_argument(
+        "job_ids",
+        metavar="JOB_ID",
+        type=job_id,
+        nargs="*",
+        help="selected verify, transfer, generate and evaluate jobs",
+    )
     args = parser.parse_args(argv)
-    ids = list(dict.fromkeys(
-        ([args.baseline_job_id] if args.baseline_job_id else []) + [ident for _, ident in args.row] + args.job_ids
-    ))
+    ids = list(
+        dict.fromkeys(
+            ([args.baseline_job_id] if args.baseline_job_id else [])
+            + [ident for _, ident in args.row]
+            + args.job_ids
+        )
+    )
     opener = build_opener(ProxyHandler({}), NoRedirect())
     checker = [sys.executable, str(Path(__file__).with_name("release_check.py"))]
     if args.baseline_job_id:
@@ -103,7 +123,8 @@ def main(argv=None):
             total = len(state["jobs"])
             if "ended_jobs_total" in state:
                 total = state["ended_jobs_total"] + sum(
-                    job.get("state") in ("queued", "running") for job in state["jobs"])
+                    job.get("state") in ("queued", "running") for job in state["jobs"]
+                )
             print(f"No job IDs selected ({total} jobs in controller).", file=sys.stderr)
         else:
             snapshot = Path(tempfile.mkdtemp(prefix="snapshot-", dir=args.exports.resolve()))
@@ -112,7 +133,11 @@ def main(argv=None):
                 try:
                     raw, detail = get(opener, f"{args.controller}/api/jobs/{ident}")
                     state = detail.get("state")
-                    if detail.get("id") != ident or state not in STATES or not isinstance(detail.get("events"), list):
+                    if (
+                        detail.get("id") != ident
+                        or state not in STATES
+                        or not isinstance(detail.get("events"), list)
+                    ):
                         raise ValueError("response is not the requested controller job detail")
                     path = snapshot / f"{ident}.json"
                     temporary = path.with_suffix(".partial")
@@ -135,7 +160,9 @@ def main(argv=None):
     # Only pass this invocation's exports. Prior snapshots are audit records,
     # not a substitute for unavailable jobs on the selected controller.
     result = subprocess.run(checker, check=False)
-    return result.returncode if result.returncode > 0 else int(result.returncode != 0 or not collection_complete)
+    return (
+        result.returncode if result.returncode > 0 else int(result.returncode != 0 or not collection_complete)
+    )
 
 
 if __name__ == "__main__":

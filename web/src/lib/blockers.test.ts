@@ -4,7 +4,12 @@ import { blockerText, visibleBlockers, type Blocker } from './blockers';
 describe('field blockers', () => {
   const blockers: Blocker[] = [
     { field: 'model', text: 'Select a model' },
-    { field: 'host', host: 'Worker B', text: 'Enable comparison jobs.', fixAnchor: '#/settings/infrastructure?host=worker-b&section=policy' },
+    {
+      field: 'host',
+      host: 'Worker B',
+      text: 'Enable comparison jobs.',
+      fixAnchor: '#/settings/infrastructure?host=worker-b&section=policy',
+    },
   ];
 
   it('shows only errors for touched fields until submission is attempted', () => {

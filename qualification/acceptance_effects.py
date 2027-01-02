@@ -15,7 +15,7 @@ MAX_FILE = 4 << 30  # The worker's DARE sample index stride per input.
 def tensors(path):
     """Map each name to (header entry, raw bytes)."""
     with open(path, "rb") as stream:
-        length, = struct.unpack("<Q", stream.read(8))
+        (length,) = struct.unpack("<Q", stream.read(8))
         header = json.loads(stream.read(length))
         header.pop("__metadata__", None)
         result = {}
@@ -30,8 +30,10 @@ def only_changed(parent, child, expected):
     before, after = tensors(parent), tensors(child)
     require(before.keys() == after.keys(), "the edit changed the tensor names")
     changed = {name for name in before if before[name][1] != after[name][1]}
-    require(changed == set(expected),
-            f"changed tensors differ: expected {sorted(expected)}, got {sorted(changed)}")
+    require(
+        changed == set(expected),
+        f"changed tensors differ: expected {sorted(expected)}, got {sorted(changed)}",
+    )
     return before, after
 
 
@@ -58,26 +60,32 @@ def check_pruning(parent, child, plan):
         magnitude, zero = old & 0x7FFF, (new & 0x7FFF) == 0
         if mode == "unstructured":
             count = max(rows * cols * points // 10000, int((magnitude == 0).sum()))
-            require(int(zero.sum()) == count,
-                    f"{name}: expected {count} zero weights, got {int(zero.sum())}")
-            require(magnitude[zero].max() <= magnitude[~zero].min(),
-                    f"{name}: the mask did not remove the smallest weights")
+            require(int(zero.sum()) == count, f"{name}: expected {count} zero weights, got {int(zero.sum())}")
+            require(
+                magnitude[zero].max() <= magnitude[~zero].min(),
+                f"{name}: the mask did not remove the smallest weights",
+            )
         else:
             groups = plan["heads"] if mode == "attention_heads" else cols
             width = cols // groups
             columns = zero.all(axis=0).reshape(groups, width)
             removed = columns.all(axis=1)
             count = groups * points // 10000
-            require(int(removed.sum()) == count,
-                    f"{name}: expected {count} zero groups, got {int(removed.sum())}")
-            require((np.repeat(removed, width)[None, :] | (old == new)).all(),
-                    f"{name}: a weight outside the mask changed")
+            require(
+                int(removed.sum()) == count, f"{name}: expected {count} zero groups, got {int(removed.sum())}"
+            )
+            require(
+                (np.repeat(removed, width)[None, :] | (old == new)).all(),
+                f"{name}: a weight outside the mask changed",
+            )
             # Wanda ranks by a saliency that needs the trace; only its size is checked.
             if mode != "wanda_mlp":
                 values = (old.astype(np.uint32) << 16).view(np.float32)
                 scores = np.abs(values.astype(np.float64)).sum(axis=0).reshape(groups, width).sum(axis=1)
-                require(scores[removed].max() <= scores[~removed].min(),
-                        f"{name}: the mask did not remove the weakest groups")
+                require(
+                    scores[removed].max() <= scores[~removed].min(),
+                    f"{name}: the mask did not remove the weakest groups",
+                )
         zeroed[name] = int(zero.sum())
     return zeroed
 
@@ -111,8 +119,10 @@ def merge_values(base, inputs, weights, algorithm, offset=0, width=2):
         elif method.startswith("dare") and algorithm["drop_rate"]:
             rate = float(np.float32(algorithm["drop_rate"]))
             scale = np.float32(1) / (np.float32(1) - np.float32(rate))
-            kept = [uniform(algorithm["seed"], MAX_FILE * j + offset + i * width) >= rate
-                    for i in range(delta.size)]
+            kept = [
+                uniform(algorithm["seed"], MAX_FILE * j + offset + i * width) >= rate
+                for i in range(delta.size)
+            ]
             delta = np.where(kept, delta * scale, np.float32(0))
         weighted.append(delta * np.float32(weight))
         total = total + weighted[-1]
@@ -145,8 +155,9 @@ def check_merge(parent, child, tensor, edits, weights, algorithm):
             bits[i] = bf16(float(base[i]) + value)
         inputs.append(floats(bits))
     merged = merge_values(base, inputs, weights, algorithm, entry["data_offsets"][0])
-    expected = np.array([old[i] if value == base[i] else bf16(float(value))
-                         for i, value in enumerate(merged)], "<u2")
+    expected = np.array(
+        [old[i] if value == base[i] else bf16(float(value)) for i, value in enumerate(merged)], "<u2"
+    )
     wrong = int((expected != np.frombuffer(after[tensor][1], "<u2")).sum())
     require(not wrong, f"{tensor}: {wrong} elements differ from the client-side merge")
     return int((expected != old).sum())
@@ -155,5 +166,7 @@ def check_merge(parent, child, tensor, edits, weights, algorithm):
 def require_efficacy(method, scores):
     """An edit must make its target more likely than before."""
     target = scores["counterfact_target_probability"]
-    require(target["after"] > target["before"],
-            f"{method}: target probability did not rise: {target['before']} -> {target['after']}")
+    require(
+        target["after"] > target["before"],
+        f"{method}: target probability did not rise: {target['before']} -> {target['after']}",
+    )

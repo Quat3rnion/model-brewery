@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import runpy
-import shutil
 import struct
 import subprocess
 import sys
@@ -16,16 +15,22 @@ import unittest
 
 TOOLS = Path(__file__).parent
 # The remote programs take the home directory from the password database.
-WRAPPER = ("import pwd, sys, types\n"
-           "home = sys.argv.pop(1)\n"
-           "pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=home)\n"
-           "exec(compile(sys.argv.pop(1), 'remote', 'exec'), {'__name__': '__main__'})\n")
+WRAPPER = (
+    "import pwd, sys, types\n"
+    "home = sys.argv.pop(1)\n"
+    "pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir=home)\n"
+    "exec(compile(sys.argv.pop(1), 'remote', 'exec'), {'__name__': '__main__'})\n"
+)
 
 
 def remote(tool, home, frame):
     program = runpy.run_path(str(TOOLS / tool))["REMOTE"]
-    return subprocess.run([sys.executable, "-I", "-B", "-c", WRAPPER, str(home), program],
-                          input=frame, capture_output=True, timeout=60)
+    return subprocess.run(
+        [sys.executable, "-I", "-B", "-c", WRAPPER, str(home), program],
+        input=frame,
+        capture_output=True,
+        timeout=60,
+    )
 
 
 def elf():
@@ -37,17 +42,32 @@ class WorkerInstall(unittest.TestCase):
     def test_a_damaged_published_bundle_is_replaced_and_kept(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         data = {name: name.encode() * 100 for name in ("brewery-worker", "brewery-engine")}
-        files = {name: {"size": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}
-                 for name, blob in data.items()}
-        frame = json.dumps({"op": "install", "id": "w1", "home": str(home), "arch": os.uname().machine,
-                            "bundle_id": "a" * 64, "files": files}).encode() + b"\n"
+        files = {
+            name: {"size": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}
+            for name, blob in data.items()
+        }
+        frame = (
+            json.dumps(
+                {
+                    "op": "install",
+                    "id": "w1",
+                    "home": str(home),
+                    "arch": os.uname().machine,
+                    "bundle_id": "a" * 64,
+                    "files": files,
+                }
+            ).encode()
+            + b"\n"
+        )
         frame += b"".join(data.values())
         parent = home / ".local/share/model-brewery/workers/w1"
         bundle = parent / ("a" * 64)
         self.assertEqual(remote("brewery-provision", home, frame).returncode, 0)
 
-        for damage in (lambda: (bundle / "brewery-engine").write_bytes(b"truncated"),
-                       lambda: (bundle / "worker.json").unlink()):
+        for damage in (
+            lambda: (bundle / "brewery-engine").write_bytes(b"truncated"),
+            lambda: (bundle / "worker.json").unlink(),
+        ):
             damage()
             result = remote("brewery-provision", home, frame)
             self.assertEqual(result.returncode, 0, result.stderr.decode())
@@ -60,16 +80,24 @@ class WorkerInstall(unittest.TestCase):
         bundle.chmod(0o770)
         self.assertNotEqual(remote("brewery-provision", home, frame).returncode, 0)
 
-
     def test_an_update_keeps_the_active_install_and_the_operator_values(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         parent = home / ".local/share/model-brewery/workers/w1"
 
         def frame(op, bundle, data, **extra):
-            files = {name: {"size": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}
-                     for name, blob in data.items()}
-            head = {"op": op, "id": "w1", "home": str(home), "arch": os.uname().machine,
-                    "bundle_id": bundle, "files": files, **extra}
+            files = {
+                name: {"size": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}
+                for name, blob in data.items()
+            }
+            head = {
+                "op": op,
+                "id": "w1",
+                "home": str(home),
+                "arch": os.uname().machine,
+                "bundle_id": bundle,
+                "files": files,
+                **extra,
+            }
             return json.dumps(head).encode() + b"\n" + b"".join(data.values())
 
         old = {name: b"old " + name.encode() for name in ("brewery-worker", "brewery-engine")}
@@ -114,24 +142,40 @@ class EditorInstall(unittest.TestCase):
     def frame(self, helper, **extra):
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w:") as tar:
-            for name, blob in (("brewery-worker", elf()), ("brewery-engine", elf()),
-                               ("brewery-weight-edit", helper), ("brewery-weight-tune", helper)):
+            for name, blob in (
+                ("brewery-worker", elf()),
+                ("brewery-engine", elf()),
+                ("brewery-weight-edit", helper),
+                ("brewery-weight-tune", helper),
+            ):
                 member = tarfile.TarInfo(name)
                 member.size, member.mode = len(blob), 0o700
                 tar.addfile(member, io.BytesIO(blob))
         data = archive.getvalue()
-        header = {"worker": "w1", "model_directory": str(self.disk / "model"),
-                  "generation": "0" * 8 + "-0000-0000-0000-" + "0" * 12, "size": len(data),
-                  "sha256": hashlib.sha256(data).hexdigest(), **extra}
+        header = {
+            "worker": "w1",
+            "model_directory": str(self.disk / "model"),
+            "generation": "0" * 8 + "-0000-0000-0000-" + "0" * 12,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            **extra,
+        }
         return json.dumps(header).encode() + b"\n" + data
 
     def helper(self, before=""):
-        answer = {"schema": "brewery.weight-runtime.v1", "formats": ["gguf", "hgn", "safetensors", "hf"],
-                  "visual": True, "packed": True, "proof_source_fds": True}
-        return (f"#!{sys.executable}\nimport json, sys, time\n{before}\n"
-                "jobs = (['weight_tune'] if 'tune' in sys.argv[0] else\n"
-                "        ['weight_inspect', 'weight_propose', 'weight_apply'])\n"
-                f"print(json.dumps(dict({answer!r}, jobs=jobs)))\n").encode()
+        answer = {
+            "schema": "brewery.weight-runtime.v1",
+            "formats": ["gguf", "hgn", "safetensors", "hf"],
+            "visual": True,
+            "packed": True,
+            "proof_source_fds": True,
+        }
+        return (
+            f"#!{sys.executable}\nimport json, sys, time\n{before}\n"
+            "jobs = (['weight_tune'] if 'tune' in sys.argv[0] else\n"
+            "        ['weight_inspect', 'weight_propose', 'weight_apply'])\n"
+            f"print(json.dumps(dict({answer!r}, jobs=jobs)))\n"
+        ).encode()
 
     def leftovers(self):
         parent = self.home / ".local/share/model-brewery/editors/w1"
@@ -146,8 +190,10 @@ class EditorInstall(unittest.TestCase):
     def test_a_failed_publication_leaves_no_scratch_directory(self):
         parent = self.home / ".local/share/model-brewery/editors/w1"
         # The second probe creates the destination, so the final rename is refused.
-        collide = (f"import os\nif 'tune' in sys.argv[0]:\n"
-                   f"    os.makedirs({str(parent)!r} + '/' + '0'*8 + '-0000-0000-0000-' + '0'*12)")
+        collide = (
+            f"import os\nif 'tune' in sys.argv[0]:\n"
+            f"    os.makedirs({str(parent)!r} + '/' + '0'*8 + '-0000-0000-0000-' + '0'*12)"
+        )
         result = remote("brewery-editor-provision", self.home, self.frame(self.helper(collide)))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list((self.disk / "brewery-private-hf-scratch").iterdir()), [])
@@ -161,12 +207,14 @@ class EditorInstall(unittest.TestCase):
         hand.mkdir(mode=0o700)
         baseline = json.loads((generation / "worker.json").read_text())
         config = dict(baseline, engine=str(hand / "brewery-engine"), hf_gguf_build_queue="/opt/queue")
-        config["engine_env"] = dict(baseline["engine_env"],
-                                    BREWERY_WEIGHT_EDIT=str(hand / "brewery-weight-edit"),
-                                    BREWERY_WEIGHT_TUNE=str(generation / "brewery-weight-tune"),
-                                    BREWERY_CPU_THREADS="12",
-                                    BREWERY_GGUF_QUANTIZER=str(hand / "llama-quantize"),
-                                    BREWERY_GGUF_PERPLEXITY_SHA256="c" * 64)
+        config["engine_env"] = dict(
+            baseline["engine_env"],
+            BREWERY_WEIGHT_EDIT=str(hand / "brewery-weight-edit"),
+            BREWERY_WEIGHT_TUNE=str(generation / "brewery-weight-tune"),
+            BREWERY_CPU_THREADS="12",
+            BREWERY_GGUF_QUANTIZER=str(hand / "llama-quantize"),
+            BREWERY_GGUF_PERPLEXITY_SHA256="c" * 64,
+        )
         (hand / "worker.json").write_text(json.dumps(config))
         (hand / "worker.json").chmod(0o600)
         current = {"worker": str(hand / "brewery-worker"), "config": str(hand / "worker.json")}
@@ -179,9 +227,11 @@ class EditorInstall(unittest.TestCase):
         self.assertEqual(release.parent, generation / "releases")
         made = json.loads((release / "worker.json").read_text())
         expected = dict(config, engine=str(release / "brewery-engine"))
-        expected["engine_env"] = dict(config["engine_env"],
-                                      BREWERY_WEIGHT_EDIT=str(release / "brewery-weight-edit"),
-                                      BREWERY_WEIGHT_TUNE=str(release / "brewery-weight-tune"))
+        expected["engine_env"] = dict(
+            config["engine_env"],
+            BREWERY_WEIGHT_EDIT=str(release / "brewery-weight-edit"),
+            BREWERY_WEIGHT_TUNE=str(release / "brewery-weight-tune"),
+        )
         self.assertEqual(made, expected)
         self.assertEqual((release / "worker.json").stat().st_mode & 0o777, 0o600)
         self.assertEqual((generation / "worker.json").read_bytes(), before)
@@ -198,8 +248,9 @@ class EditorInstall(unittest.TestCase):
         self.assertEqual(self.leftovers(), [])
 
     def test_nothing_is_published_after_the_caller_gave_up(self):
-        result = remote("brewery-editor-provision", self.home,
-                        self.frame(self.helper("time.sleep(2)"), deadline=1))
+        result = remote(
+            "brewery-editor-provision", self.home, self.frame(self.helper("time.sleep(2)"), deadline=1)
+        )
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.leftovers(), [])
 

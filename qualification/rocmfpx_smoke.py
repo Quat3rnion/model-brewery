@@ -78,7 +78,7 @@ def fixture(path, context=64):
             ("blk.0.ffn_up.weight", hidden, width),
             ("blk.0.ffn_down.weight", width, hidden),
         ):
-            writer.add_tensor(name, rng.standard_normal((rows, cols), dtype=np.float32) * np.float32(.025))
+            writer.add_tensor(name, rng.standard_normal((rows, cols), dtype=np.float32) * np.float32(0.025))
         for name in ("output_norm", "blk.0.attn_norm", "blk.0.ffn_norm"):
             writer.add_tensor(f"{name}.weight", np.ones(width, dtype=np.float32))
         writer.write_header_to_file()
@@ -90,8 +90,16 @@ def fixture(path, context=64):
 
 def run(out, name, env, *args):
     with (out / f"{name}.log").open("xb") as stream:
-        subprocess.run(args, env=env, stdin=subprocess.DEVNULL, stdout=stream,
-                       stderr=subprocess.STDOUT, timeout=60, check=True, cwd=out)
+        subprocess.run(
+            args,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            timeout=60,
+            check=True,
+            cwd=out,
+        )
     return (out / f"{name}.log").read_text(errors="replace")
 
 
@@ -99,8 +107,7 @@ def inventory(path):
     need(0 < path.stat().st_size <= MAX_BYTES, f"{path}: fixture size out of bounds")
     reader = GGUFReader(path, "r")
     ftype = int(reader.fields["general.file_type"].contents())
-    tensors = {t.name: (int(t.tensor_type), tuple(map(int, t.shape)), int(t.n_bytes))
-               for t in reader.tensors}
+    tensors = {t.name: (int(t.tensor_type), tuple(map(int, t.shape)), int(t.n_bytes)) for t in reader.tensors}
     need(len(tensors) == len(reader.tensors), "duplicate tensor names")
     return ftype, tensors
 
@@ -119,8 +126,13 @@ def main(args):
     need(out.is_relative_to("/arboretum") and out != Path("/arboretum"), "use a new /arboretum directory")
     quantizer, reader = args.quantizer.resolve(strict=True), args.reader.resolve(strict=True)
     out.mkdir(mode=0o700)
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(out), "TMPDIR": str(out), "LC_ALL": "C",
-           "OMP_NUM_THREADS": "2"}
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(out),
+        "TMPDIR": str(out),
+        "LC_ALL": "C",
+        "OMP_NUM_THREADS": "2",
+    }
     src = out / "qwen2-f32.gguf"
     fixture(src)
     before = sha(src)
@@ -131,44 +143,72 @@ def main(args):
     for preset, (tid, file_type, block) in PRESETS.items():
         model = out / f"{preset}.gguf"
         plan = run(out, f"{preset}.plan", env, quantizer, "--dry-run", src, model, preset, "2")
-        need(not model.exists() and f"({preset.lower()})" in plan and "quant size" in plan,
-             f"{preset}: dry-run failed to plan the fork layout without writing")
+        need(
+            not model.exists() and f"({preset.lower()})" in plan and "quant size" in plan,
+            f"{preset}: dry-run failed to plan the fork layout without writing",
+        )
         run(out, f"{preset}.quantize", env, quantizer, src, model, preset, "2")
         observed_type, tensors = inventory(model)
         need(observed_type == file_type, f"{preset}: wrong general.file_type")
-        need({n: t[1] for n, t in tensors.items()} == {n: t[1] for n, t in source.items()},
-             f"{preset}: tensor inventory changed")
+        need(
+            {n: t[1] for n, t in tensors.items()} == {n: t[1] for n, t in source.items()},
+            f"{preset}: tensor inventory changed",
+        )
         members = {n: size for n, (kind, shape, size) in tensors.items() if kind == tid}
         need(members, f"{preset}: default routing did not emit the requested layout")
         for n, size in members.items():
             shape = tensors[n][1]
-            need(shape[0] % 32 == 0 and size == (int(np.prod(shape)) // 32) * block,
-                 f"{preset}: invalid block bytes for {n}")
+            need(
+                shape[0] % 32 == 0 and size == (int(np.prod(shape)) // 32) * block,
+                f"{preset}: invalid block bytes for {n}",
+            )
         need(model.stat().st_size < src.stat().st_size, f"{preset}: output did not shrink")
-        rows[preset] = {"sha256": sha(model), "file_bytes": model.stat().st_size,
-                        "file_type": file_type, "tensor_type": tid, "bytes_per_32_weights": block,
-                        "fork_tensors": members, "decoded_tokens": decode(out, env, reader, model, preset)}
+        rows[preset] = {
+            "sha256": sha(model),
+            "file_bytes": model.stat().st_size,
+            "file_type": file_type,
+            "tensor_type": tid,
+            "bytes_per_32_weights": block,
+            "fork_tensors": members,
+            "decoded_tokens": decode(out, env, reader, model, preset),
+        }
 
     # A stock Q8 carrier can hold a fork tensor override; the override does not
     # redefine general.file_type. Here regex is anchored to one exact tensor.
     override = f"^{re.escape(Q)}$=q4_0_rocmfp4_fast"
     mixed = out / "override.gguf"
     run(out, "override.plan", env, quantizer, "--dry-run", "--tensor-type", override, src, "Q8_0", "2")
-    need(not mixed.exists() and not (out / "ggml-model-Q8_0.gguf").exists(),
-         "implicit-path dry-run wrote an output")
+    need(
+        not mixed.exists() and not (out / "ggml-model-Q8_0.gguf").exists(),
+        "implicit-path dry-run wrote an output",
+    )
     run(out, "override.quantize", env, quantizer, "--tensor-type", override, src, mixed, "Q8_0", "2")
     mixture_type, mixture = inventory(mixed)
-    need(mixture_type == 7 and [n for n, t in mixture.items() if t[0] == 101] == [Q],
-         "unexpected Q8_0 carrier or fork override scope")
+    need(
+        mixture_type == 7 and [n for n, t in mixture.items() if t[0] == 101] == [Q],
+        "unexpected Q8_0 carrier or fork override scope",
+    )
     mixed_decode = decode(out, env, reader, mixed, "override")
     pure = out / "pure-control.gguf"
     run(out, "pure.quantize", env, quantizer, "--pure", "--tensor-type", override, src, pure, "Q8_0", "2")
     need(inventory(pure)[1][Q][0] == 8, "--pure did not suppress regex override")
     need(sha(src) == before, "source was modified")
-    report = {"source_sha256": before, "source_bytes": src.stat().st_size, "source_decoded_tokens": base_decode,
-              "quantizer_sha256": sha(quantizer), "reader_sha256": sha(reader), "presets": rows,
-              "override": {"carrier": "Q8_0", "file_type": mixture_type, "tensor_type": 101,
-                           "tensor": Q, "decoded_tokens": mixed_decode, "pure_tensor_type": 8}}
+    report = {
+        "source_sha256": before,
+        "source_bytes": src.stat().st_size,
+        "source_decoded_tokens": base_decode,
+        "quantizer_sha256": sha(quantizer),
+        "reader_sha256": sha(reader),
+        "presets": rows,
+        "override": {
+            "carrier": "Q8_0",
+            "file_type": mixture_type,
+            "tensor_type": 101,
+            "tensor": Q,
+            "decoded_tokens": mixed_decode,
+            "pure_tensor_type": 8,
+        },
+    }
     (out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print(out / "receipt.json")
 

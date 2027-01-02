@@ -36,8 +36,15 @@ BLOCK, HEADS, WIDTH, ROPE = 4, 4, 128, 64
 ATTENTION = "brewery_qsa_dense"
 MAX_HELDOUT_EXAMPLE_HASHES = 250_000
 DISTRIBUTED_SHARD = re.compile(r"shard-[0-9]{5}-model-[0-9]{5}-of-[0-9]{5}\.safetensors")
-TOKENIZER_CLASSES = (None, "Qwen2Tokenizer", "Qwen2TokenizerFast", "Qwen3_5Tokenizer",
-                     "Qwen3_5TokenizerFast", "TokenizersBackend", "PreTrainedTokenizerFast")
+TOKENIZER_CLASSES = (
+    None,
+    "Qwen2Tokenizer",
+    "Qwen2TokenizerFast",
+    "Qwen3_5Tokenizer",
+    "Qwen3_5TokenizerFast",
+    "TokenizersBackend",
+    "PreTrainedTokenizerFast",
+)
 
 
 def digest(path):
@@ -97,9 +104,11 @@ def teacher_source(source):
             raise ValueError(f"Teacher config must not specify {selector}")
     if config.get("tokenizer_class") not in TOKENIZER_CLASSES:
         raise ValueError("Teacher config must use a supported Qwen tokenizer class")
-    for subconfig, types in ((config, ("qwen3_5",)),
-                             (config.get("text_config"), (None, "qwen3_5_text")),
-                             (config.get("vision_config"), (None, "qwen3_5", "qwen3_5_vision"))):
+    for subconfig, types in (
+        (config, ("qwen3_5",)),
+        (config.get("text_config"), (None, "qwen3_5_text")),
+        (config.get("vision_config"), (None, "qwen3_5", "qwen3_5_vision")),
+    ):
         if not isinstance(subconfig, dict) or subconfig.get("quantization_config") is not None:
             raise ValueError("Teacher config must describe an unquantized Qwen text and vision model")
         if subconfig.get("model_type") not in types or subconfig.get("fusion_config") is not None:
@@ -120,8 +129,11 @@ def teacher_source(source):
         raise ValueError("Teacher SafeTensors index must contain metadata and a nonempty weight_map")
     checked = set()
     for name in weight_map.values():
-        if (not isinstance(name, str) or not name.endswith(".safetensors")
-                or any(ch in name for ch in ("/", "\\", "\0"))):
+        if (
+            not isinstance(name, str)
+            or not name.endswith(".safetensors")
+            or any(ch in name for ch in ("/", "\\", "\0"))
+        ):
             raise ValueError("Teacher SafeTensors shard is not a regular local member")
         if name not in checked:
             if not regular_member(source / name):
@@ -159,7 +171,14 @@ def tokenizer_source(source):
         config = json.load(stream, object_pairs_hook=unique_json_object)
     if not isinstance(config, dict):
         raise ValueError("Teacher tokenizer_config.json must contain an object")
-    for selector in ("fast_tokenizer_files", "auto_map", "init_inputs", "tokenizer_object", "vocab", "merges"):
+    for selector in (
+        "fast_tokenizer_files",
+        "auto_map",
+        "init_inputs",
+        "tokenizer_object",
+        "vocab",
+        "merges",
+    ):
         if selector in config:
             raise ValueError(f"Teacher tokenizer config must not specify {selector}")
     if config.get("tokenizer_class") not in TOKENIZER_CLASSES:
@@ -182,7 +201,10 @@ def load_teacher_tokenizer(source, model_config, output):
     with teacher_file_view(source, names, output) as view:
         (view / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
         return AutoTokenizer.from_pretrained(
-            view, config=model_config, local_files_only=True, trust_remote_code=False,
+            view,
+            config=model_config,
+            local_files_only=True,
+            trust_remote_code=False,
         )
 
 
@@ -194,7 +216,9 @@ def plan_teacher_devices(model, gpu_capacity):
     caps = {i: capacity for i, capacity in gpu_capacity.items() if capacity > 0}
     plan = _get_device_map(model, "sequential", {**caps, "cpu": 0}, hf_quantizer=None)
     if not plan or any(device not in caps for device in plan.values()):
-        raise RuntimeError("The BF16 teacher does not fit the per-GPU budgets; CPU and disk offload are not supported")
+        raise RuntimeError(
+            "The BF16 teacher does not fit the per-GPU budgets; CPU and disk offload are not supported"
+        )
     return plan
 
 
@@ -206,7 +230,9 @@ def require_heldout_improvement(before, after):
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--probe", action="store_true", help="Check GPU/backend readiness without loading a model")
+    parser.add_argument(
+        "--probe", action="store_true", help="Check GPU/backend readiness without loading a model"
+    )
     parser.add_argument("--source", type=Path)
     parser.add_argument("--train-data", type=Path)
     parser.add_argument("--eval-data", type=Path)
@@ -215,18 +241,29 @@ def arguments():
     parser.add_argument("--seq-len", type=int)
     parser.add_argument("--seed", type=int)
     parser.add_argument("--lr", type=float)
-    parser.add_argument("--budget", type=int, default=2048, help="Token budget for held-out top-block capture")
+    parser.add_argument(
+        "--budget", type=int, default=2048, help="Token budget for held-out top-block capture"
+    )
     parser.add_argument("--query-chunk", type=int, default=128)
-    parser.add_argument("--device", choices=("auto", "cpu"), default="auto",
-                        help="Auto uses local GPUs; CPU is for small fixtures")
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cpu"),
+        default="auto",
+        help="Auto uses local GPUs; CPU is for small fixtures",
+    )
     args = parser.parse_args()
     if args.probe:
         return args
     for name in ("source", "train_data", "eval_data", "output_dir", "steps", "seq_len", "seed", "lr"):
         if getattr(args, name) is None:
             parser.error(f"--{name.replace('_', '-')} is required")
-    for name, low, high in (("steps", 1, 10000), ("seq_len", 8, 16384), ("seed", 0, 2**32 - 1),
-                            ("budget", 1, 16384), ("query_chunk", 1, 512)):
+    for name, low, high in (
+        ("steps", 1, 10000),
+        ("seq_len", 8, 16384),
+        ("seed", 0, 2**32 - 1),
+        ("budget", 1, 16384),
+        ("query_chunk", 1, 512),
+    ):
         if not low <= getattr(args, name) <= high:
             parser.error(f"--{name.replace('_', '-')} must be between {low} and {high}")
     if not 0 < args.lr <= 1:
@@ -246,8 +283,12 @@ def main():
         output = args.output_dir
         output.mkdir(mode=0o700, exist_ok=True)
         entry = output.lstat()
-        if (not stat.S_ISDIR(entry.st_mode) or entry.st_uid != os.getuid()
-                or entry.st_mode & 0o077 or any(output.iterdir())):
+        if (
+            not stat.S_ISDIR(entry.st_mode)
+            or entry.st_uid != os.getuid()
+            or entry.st_mode & 0o077
+            or any(output.iterdir())
+        ):
             raise ValueError("--output-dir must be an empty private directory owned by this process")
 
     import accelerate  # noqa: F401 - required by device-map loading
@@ -277,39 +318,60 @@ def main():
     expected = [i for i, kind in enumerate(text_config.layer_types) if kind == "full_attention"]
     if not expected:
         raise ValueError("The teacher has no full-attention text layers")
-    if not cpu and ((text_config.hidden_size, text_config.num_attention_heads,
-                     text_config.num_key_value_heads, text_config.head_dim) != (5120, 24, 4, 256)
-                    or expected != list(range(3, 64, 4))):
+    if not cpu and (
+        (
+            text_config.hidden_size,
+            text_config.num_attention_heads,
+            text_config.num_key_value_heads,
+            text_config.head_dim,
+        )
+        != (5120, 24, 4, 256)
+        or expected != list(range(3, 64, 4))
+    ):
         raise ValueError("GPU training requires the Qwen3.8-27B dense text architecture")
     if args.seq_len > text_config.max_position_embeddings:
         raise ValueError("--seq-len exceeds the teacher context length")
     load = {"device_map": {"": "cpu"}, "dtype": torch.float32}
     if not cpu:
         # Leave room for activations, FP32 indexers and optimizer state on each GPU.
-        gpu_capacity = {i: max(0, torch.cuda.mem_get_info(i)[0] - 3 * 1024**3)
-                        for i in range(torch.cuda.device_count())}
+        gpu_capacity = {
+            i: max(0, torch.cuda.mem_get_info(i)[0] - 3 * 1024**3) for i in range(torch.cuda.device_count())
+        }
         if sum(gpu_capacity.values()) < 50 * 1024**3:
             raise RuntimeError("Not enough free GPU memory for the BF16 27B checkpoint and training")
         # The aggregate check is only a lower bound. Plan on a metadata-only
         # copy so placement failures cannot start loading or offloading shards.
         with torch.device("meta"):
             template = Qwen3_5ForConditionalGeneration._from_config(
-                deepcopy(config), dtype=torch.bfloat16, attn_implementation="sdpa",
+                deepcopy(config),
+                dtype=torch.bfloat16,
+                attn_implementation="sdpa",
             )
         load = {"device_map": plan_teacher_devices(template, gpu_capacity), "dtype": torch.bfloat16}
         del template
     with teacher_weight_view(source, teacher, output) as weight_view:
         model, loading = Qwen3_5ForConditionalGeneration.from_pretrained(
-            weight_view, config=config, generation_config=GenerationConfig.from_model_config(config),
-            local_files_only=True, trust_remote_code=False, use_safetensors=True, attn_implementation="sdpa",
-            output_loading_info=True, use_kernels=False, **load,
+            weight_view,
+            config=config,
+            generation_config=GenerationConfig.from_model_config(config),
+            local_files_only=True,
+            trust_remote_code=False,
+            use_safetensors=True,
+            attn_implementation="sdpa",
+            output_loading_info=True,
+            use_kernels=False,
+            **load,
         )
     if any(loading.get(key) for key in ("missing_keys", "mismatched_keys", "error_msgs")):
         raise ValueError("The teacher checkpoint did not supply every required backbone tensor")
     if not cpu and any(parameter.device.type != "cuda" for parameter in model.parameters()):
-        raise RuntimeError("QSA training needs the whole teacher on GPUs; CPU and disk offload are not supported")
+        raise RuntimeError(
+            "QSA training needs the whole teacher on GPUs; CPU and disk offload are not supported"
+        )
     model.eval().requires_grad_(False)
-    teacher_parameters = {name: (parameter, parameter._version) for name, parameter in model.named_parameters()}
+    teacher_parameters = {
+        name: (parameter, parameter._version) for name, parameter in model.named_parameters()
+    }
     text = model.model.language_model
     if any("_qsa_indexer." in name for name in loading.get("unexpected_keys", ())):
         raise ValueError("Use a dense checkpoint without existing QSA tensors")
@@ -350,33 +412,60 @@ def main():
         if any(p.grad is None or not torch.isfinite(p.grad).all() for p in params):
             raise RuntimeError("The indexer gradient is missing or non-finite")
         optimizer.step()
-        print(json.dumps({"step": step + 1, "steps": args.steps, "train_loss": result.report()["kl"]}),
-              flush=True)
+        print(
+            json.dumps({"step": step + 1, "steps": args.steps, "train_loss": result.report()["kl"]}),
+            flush=True,
+        )
     after = evaluate(run, chunks(args.eval_data))
     require_heldout_improvement(before, after)
-    if any(p.requires_grad or p.grad is not None or p._version != version
-           for p, version in teacher_parameters.values()):
+    if any(
+        p.requires_grad or p.grad is not None or p._version != version
+        for p, version in teacher_parameters.values()
+    ):
         raise RuntimeError("Teacher parameters did not stay frozen")
     if digest(args.train_data) != train_hash or digest(args.eval_data) != eval_hash:
         raise RuntimeError("A corpus changed during training")
-    update = math.sqrt(sum((p.detach().cpu() - start).square().sum().item()
-                           for p, start in zip(params, initial, strict=True)))
+    update = math.sqrt(
+        sum(
+            (p.detach().cpu() - start).square().sum().item() for p, start in zip(params, initial, strict=True)
+        )
+    )
     if not math.isfinite(update) or update <= 0:
         raise RuntimeError("Training did not produce a finite, nonzero indexer update")
 
-    weights = {f"model.language_model.layers.{i}.self_attn._qsa_indexer.{name}":
-               tensor.detach().to(device="cpu", dtype=torch.float32).contiguous()
-               for i, head in heads.items() for name, tensor in head.state_dict().items()}
+    weights = {
+        f"model.language_model.layers.{i}.self_attn._qsa_indexer.{name}": tensor.detach()
+        .to(device="cpu", dtype=torch.float32)
+        .contiguous()
+        for i, head in heads.items()
+        for name, tensor in head.state_dict().items()
+    }
     if any(not torch.isfinite(weight).all() for weight in weights.values()):
         raise RuntimeError("Non-finite indexer weights cannot be exported")
     metrics = {
-        "status": "passed", "torch_version": str(torch.__version__), "steps": args.steps, "seq_len": args.seq_len, "seed": args.seed, "lr": args.lr,
-        "train_loss": train_total.report()["kl"], "heldout_loss": after["kl"], "before": before, "after": after,
-        "full_attention_layers": expected, "budget": args.budget, "indexer_update_l2": update,
-        "source_config_sha256": source_config_hash, "train_data_sha256": train_hash, "eval_data_sha256": eval_hash,
+        "status": "passed",
+        "torch_version": str(torch.__version__),
+        "steps": args.steps,
+        "seq_len": args.seq_len,
+        "seed": args.seed,
+        "lr": args.lr,
+        "train_loss": train_total.report()["kl"],
+        "heldout_loss": after["kl"],
+        "before": before,
+        "after": after,
+        "full_attention_layers": expected,
+        "budget": args.budget,
+        "indexer_update_l2": update,
+        "source_config_sha256": source_config_hash,
+        "train_data_sha256": train_hash,
+        "eval_data_sha256": eval_hash,
     }
-    metadata = {"format": "pt", "teacher": TEACHER, "reference_revision": REFERENCE_REVISION,
-                "source_config_sha256": source_config_hash}
+    metadata = {
+        "format": "pt",
+        "teacher": TEACHER,
+        "reference_revision": REFERENCE_REVISION,
+        "source_config_sha256": source_config_hash,
+    }
     serialized = json.dumps(metrics, indent=2, allow_nan=False) + "\n"
     tmp = output / ".indexers-building"
     with tmp.open("xb"):
@@ -394,9 +483,13 @@ def probe(torch, F):
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
 
     config = Qwen3_5TextConfig(
-        hidden_size=32, num_hidden_layers=1, layer_types=["linear_attention"],
-        linear_key_head_dim=16, linear_value_head_dim=16,
-        linear_num_key_heads=2, linear_num_value_heads=2,
+        hidden_size=32,
+        num_hidden_layers=1,
+        layer_types=["linear_attention"],
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
     )
     for i in range(torch.cuda.device_count()):
         device = torch.device("cuda", i)
@@ -410,8 +503,9 @@ def probe(torch, F):
             gdn(x.bfloat16())
         indexer = new_indexer(torch, 32, device)
         cos = torch.ones((1, 8, ROPE), device=device)
-        scores = indexer.scores(x[:, 3:6], cos[:, 3:6], cos[:, 3:6],
-                                indexer.keys(x, cos, cos)[:, :target.shape[-1]])
+        scores = indexer.scores(
+            x[:, 3:6], cos[:, 3:6], cos[:, 3:6], indexer.keys(x, cos, cos)[:, : target.shape[-1]]
+        )
         F.kl_div(scores.log_softmax(-1), target, reduction="sum").backward()
         torch.optim.AdamW(indexer.parameters(), foreach=False).step()
         torch.cuda.synchronize(i)
@@ -431,7 +525,7 @@ def corpus(tokenizer, path, length):
             cursor = 0
             while cursor < len(tokens):
                 count = min(length - len(ids), len(tokens) - cursor)
-                ids.extend(tokens[cursor:cursor + count])
+                ids.extend(tokens[cursor : cursor + count])
                 cursor += count
                 if len(ids) == length:
                     yield ids
@@ -442,6 +536,7 @@ def corpus(tokenizer, path, length):
 
 def reject_packed_overlap(train, heldout):
     """Keep only fixed-size held-out identities, and stream all training batches."""
+
     def token_identity(ids):
         return hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).digest()
 
@@ -449,7 +544,9 @@ def reject_packed_overlap(train, heldout):
     for ids in heldout:
         identities.add(token_identity(ids))
         if len(identities) > MAX_HELDOUT_EXAMPLE_HASHES:
-            raise ValueError(f"Held-out corpus exceeds {MAX_HELDOUT_EXAMPLE_HASHES} unique packed token sequences")
+            raise ValueError(
+                f"Held-out corpus exceeds {MAX_HELDOUT_EXAMPLE_HASHES} unique packed token sequences"
+            )
     if not identities:
         raise ValueError("Held-out corpus has fewer than eight tokens")
     for ids in train:
@@ -475,8 +572,12 @@ class Score:
             raise ValueError("No scoreable queries; the corpus needs at least eight tokens")
         if not math.isfinite(self.kl) or not math.isfinite(self.mass):
             raise RuntimeError("Non-finite QSA distillation metrics")
-        result = {"kl": max(0.0, self.kl / self.queries), "capture": None, "queries": self.queries,
-                  "capture_queries": self.capture_queries}
+        result = {
+            "kl": max(0.0, self.kl / self.queries),
+            "capture": None,
+            "queries": self.queries,
+            "capture_queries": self.capture_queries,
+        }
         if self.capture_queries:
             result["capture"] = max(0.0, min(1.0, self.mass / self.capture_queries))
         else:
@@ -539,6 +640,7 @@ def dense_attention(torch, F, q, k, v, scale, chunk):
     """Preserve real dense attention outputs without a quadratic fallback."""
     k, v = expand_kv(k, q.shape[1]), expand_kv(v, q.shape[1])
     from torch.nn.attention import SDPBackend, sdpa_kernel
+
     if q.is_cuda and torch.backends.cuda.can_use_flash_attention(
         torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, True, False)
     ):
@@ -549,8 +651,11 @@ def dense_attention(torch, F, q, k, v, scale, chunk):
         for start in range(0, q.shape[2], chunk):
             stop = min(start + chunk, q.shape[2])
             out[:, :, start:stop] = F.scaled_dot_product_attention(
-                q[:, :, start:stop], k[:, :, :stop], v[:, :, :stop],
-                attn_mask=causal(torch, start, stop, q.device), scale=scale,
+                q[:, :, start:stop],
+                k[:, :, :stop],
+                v[:, :, :stop],
+                attn_mask=causal(torch, start, stop, q.device),
+                scale=scale,
             )
     return out.transpose(1, 2).contiguous()
 
@@ -562,7 +667,7 @@ def block_target(torch, q, expanded_k, scale, start, stop):
     logits.masked_fill_(~causal(torch, start, stop, q.device), -torch.inf)
     mass = logits.softmax(-1, dtype=torch.float32).sum(dim=1)
     blocks = stop // BLOCK
-    pooled = mass[:, :, :blocks * BLOCK].reshape(1, stop - start, blocks, BLOCK).amax(-1)
+    pooled = mass[:, :, : blocks * BLOCK].reshape(1, stop - start, blocks, BLOCK).amax(-1)
     starts = torch.arange(blocks, device=q.device)[None, :] * BLOCK + BLOCK - 1
     positions = torch.arange(start, stop, device=q.device)[:, None]
     pooled.masked_fill_(starts > positions, 0.0)
@@ -624,9 +729,10 @@ class Distiller:
             for start in range(BLOCK - 1, seq, self.chunk):
                 stop = min(start + self.chunk, seq)
                 target = block_target(torch, q, key, scale, start, stop)
-                rows, columns = stop - start, stop // BLOCK
-                scores = indexer.scores(h[:, start:stop], cos[:, start:stop], sin[:, start:stop],
-                                        keys[:, :columns])
+                columns = stop // BLOCK
+                scores = indexer.scores(
+                    h[:, start:stop], cos[:, start:stop], sin[:, start:stop], keys[:, :columns]
+                )
                 ends = torch.arange(columns, device=q.device) * BLOCK + BLOCK - 1
                 valid = ends[None, :] <= torch.arange(start, stop, device=q.device)[:, None]
                 scores = scores.masked_fill(~valid, -torch.inf)

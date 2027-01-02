@@ -45,16 +45,16 @@ class InspectHDF5(unittest.TestCase):
 
     def test_inventory_lists_sorted_dataset_metadata(self):
         def build(f):
-            f.create_dataset("model/dense/kernel",
-                             data=np.arange(24, dtype=np.float32).reshape(2, 3, 4))
+            f.create_dataset("model/dense/kernel", data=np.arange(24, dtype=np.float32).reshape(2, 3, 4))
             f.create_dataset("model/bias", data=np.arange(3, dtype=np.float64))
             f.create_dataset("flags", data=np.array([True, False]))
             f.create_dataset("names", data=np.array([b"alpha", b"beta"], dtype=object))
             f.create_dataset("step", data=np.float64(7.0))
 
         rows = inspect_weights(self.write(build))
-        self.assertEqual([row["name"] for row in rows],
-                         ["flags", "model/bias", "model/dense/kernel", "names", "step"])
+        self.assertEqual(
+            [row["name"] for row in rows], ["flags", "model/bias", "model/dense/kernel", "names", "step"]
+        )
         by_name = {row["name"]: row for row in rows}
         self.assertEqual(by_name["model/dense/kernel"]["dtype"], "float32")
         self.assertEqual(by_name["model/dense/kernel"]["shape"], [2, 3, 4])
@@ -82,8 +82,7 @@ class InspectHDF5(unittest.TestCase):
             f.create_dataset("e", data=np.zeros(0, dtype=np.float32))
 
         path = self.write(build)
-        self.assertEqual(self.rows_for(path, tensor="s", start=0, count=1)["s"]["values"],
-                         [1.5])
+        self.assertEqual(self.rows_for(path, tensor="s", start=0, count=1)["s"]["values"], [1.5])
         self.assertEqual(self.rows_for(path, tensor="e", start=0, count=0)["e"]["values"], [])
         for start, count in ((1, 1), (0, 2)):
             with self.subTest(start=start, count=count):
@@ -110,9 +109,7 @@ class InspectHDF5(unittest.TestCase):
         self.assertIn("only hard links", str(caught.exception))
 
     def test_external_link_is_rejected(self):
-        other = self.write(
-            lambda f: f.create_dataset("d", data=np.arange(4, dtype=np.float32)),
-            "other.h5")
+        other = self.write(lambda f: f.create_dataset("d", data=np.arange(4, dtype=np.float32)), "other.h5")
 
         def build(f):
             f.create_dataset("t", data=np.arange(4, dtype=np.float32))
@@ -145,8 +142,7 @@ class InspectHDF5(unittest.TestCase):
             fpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
             fpl.set_chunk((2, 2))
             fpl.set_filter(31415, h5py.h5z.FLAG_OPTIONAL, None)
-            plugin = h5py.h5d.create(f.id, b"plugin", src.id.get_type(),
-                                     src.id.get_space(), fpl)
+            plugin = h5py.h5d.create(f.id, b"plugin", src.id.get_type(), src.id.get_space(), fpl)
             plugin.close()
             fpl.close()
 
@@ -158,8 +154,7 @@ class InspectHDF5(unittest.TestCase):
         data = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
 
         def build(f):
-            f.create_dataset("gz", data=data, compression="gzip",
-                             compression_opts=4, shuffle=True)
+            f.create_dataset("gz", data=data, compression="gzip", compression_opts=4, shuffle=True)
 
         path = self.write(build)
         row = self.rows_for(path, tensor="gz", start=0, count=24)["gz"]
@@ -170,8 +165,9 @@ class InspectHDF5(unittest.TestCase):
         np.arange(24, dtype=np.float32).tofile(raw)
 
         def build(f):
-            f.create_dataset("store", shape=(2, 3, 4), dtype="f4",
-                             external=[(str(raw), 0, raw.stat().st_size)])
+            f.create_dataset(
+                "store", shape=(2, 3, 4), dtype="f4", external=[(str(raw), 0, raw.stat().st_size)]
+            )
 
         with self.assertRaises(ValueError) as caught:
             inspect_weights(self.write(build))
@@ -179,8 +175,7 @@ class InspectHDF5(unittest.TestCase):
 
     def test_flat_slice_reads_only_the_requested_box(self):
         def build(f):
-            huge = f.create_dataset("huge", shape=(2**22, 2**22), dtype="f8",
-                                    chunks=(64, 64))
+            huge = f.create_dataset("huge", shape=(2**22, 2**22), dtype="f8", chunks=(64, 64))
             block = np.arange(256, dtype=np.float64).reshape(16, 16)
             huge[0:16, 0:16] = block
 
@@ -199,8 +194,9 @@ class InspectHDF5(unittest.TestCase):
             "inspect_hdf5._load_h5py();"
             "print(os.environ.get('HDF5_PLUGIN_PRELOAD'))"
         )
-        result = subprocess.run([sys.executable, "-B", "-c", code],
-                                text=True, capture_output=True, timeout=60)
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", code], text=True, capture_output=True, timeout=60
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "::")
 
@@ -231,8 +227,7 @@ class InspectHDF5(unittest.TestCase):
 
     def test_keras_extraction_requires_disk_reserve(self):
         archive = self.keras_archive()
-        with mock.patch("shutil.disk_usage",
-                        return_value=mock.Mock(free=1024)):
+        with mock.patch("shutil.disk_usage", return_value=mock.Mock(free=1024)):
             with self.assertRaises(ValueError) as caught:
                 inspect_weights(archive)
         self.assertIn("disk space", str(caught.exception))

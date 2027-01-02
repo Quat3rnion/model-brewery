@@ -12,8 +12,14 @@ export function blockerText({ text, host }: Blocker): string {
   return `${host ? `${host}: ` : ''}${message}${/[.!?]$/.test(message) ? '' : '.'}`;
 }
 
-export function visibleBlockers(blockers: Blocker[], touched: Readonly<Record<string, boolean>>, attempted = false): Blocker[] {
-  return attempted ? blockers : blockers.filter(({ field }) => field !== undefined && touched[field] === true);
+export function visibleBlockers(
+  blockers: Blocker[],
+  touched: Readonly<Record<string, boolean>>,
+  attempted = false,
+): Blocker[] {
+  return attempted
+    ? blockers
+    : blockers.filter(({ field }) => field !== undefined && touched[field] === true);
 }
 
 export function fieldError(blockers: Blocker[], field: string): string | undefined {
@@ -37,10 +43,22 @@ export function groupReasons(reasons: readonly FixReason[], hosts: readonly Host
     const id = new URLSearchParams(reason.fix_anchor.split('?')[1]).get('host');
     const name = id && (hosts.find((h) => h.id === id)?.name ?? id);
     const text = name
-      ? reason.text.replace(`${name}: `, '').replace(`Hosts > ${name} >`, 'Hosts > the host >').replace(`Settings for ${name}.`, 'Settings for the host.')
+      ? reason.text
+          .replace(`${name}: `, '')
+          .replace(`Hosts > ${name} >`, 'Hosts > the host >')
+          .replace(`Settings for ${name}.`, 'Settings for the host.')
       : reason.text;
     let group = groups.get(text);
-    if (!group) groups.set(text, group = { text, first: reason, hosts: [], unsupported: /does not support this operation/i.test(text) });
+    if (!group)
+      groups.set(
+        text,
+        (group = {
+          text,
+          first: reason,
+          hosts: [],
+          unsupported: /does not support this operation/i.test(text),
+        }),
+      );
     if (id && name && !group.hosts.some((h) => h.id === id)) group.hosts.push({ id, name, reason });
   }
   return [...groups.values()];

@@ -56,41 +56,69 @@ def main():
         # Keep the worker config mode from setup().
         (run / "worker.json").write_text(json.dumps(worker))
         log = args.evidence / "controller.log"
-        with log.open("w") as stream, subprocess.Popen(
-            [args.bins / "brewery"], env=env, cwd=REPO, stdout=stream, stderr=stream,
-        ) as controller:
+        with (
+            log.open("w") as stream,
+            subprocess.Popen(
+                [args.bins / "brewery"],
+                env=env,
+                cwd=REPO,
+                stdout=stream,
+                stderr=stream,
+            ) as controller,
+        ):
             try:
                 for _ in range(200):
                     require(controller.poll() is None, "controller exited")
-                    match = re.search(r"^brewery listening on (http://127\.0\.0\.1:(\d+))$",
-                                      log.read_text(), re.M)
+                    match = re.search(
+                        r"^brewery listening on (http://127\.0\.0\.1:(\d+))$", log.read_text(), re.M
+                    )
                     if match:
                         break
                     time.sleep(0.1)
                 require(match and int(match[2]) not in {0, 3000, 4095, 4141}, "unsafe port")
                 agent = Agent(match[1], args.evidence)
-                agent.post("/api/admin/actions", {"action": "set_weight_editor", "worker": "local",
-                                                 "enabled": True, "revision": 0})
-                model = agent.write("register_model", "model", kind="safetensors", host="local",
-                                    path=str(SAFE), name="Qwen2.5-0.5B-Instruct")
-                assets = agent.write("register_model", "assets", kind="assets", host="local",
-                                     path=str(run / "assets"))
-                parent = agent.write("create_scratch", "parent", parent_id=model["id"],
-                                     parent_sha256=PINS[SAFE])
+                agent.post(
+                    "/api/admin/actions",
+                    {"action": "set_weight_editor", "worker": "local", "enabled": True, "revision": 0},
+                )
+                model = agent.write(
+                    "register_model",
+                    "model",
+                    kind="safetensors",
+                    host="local",
+                    path=str(SAFE),
+                    name="Qwen2.5-0.5B-Instruct",
+                )
+                assets = agent.write(
+                    "register_model", "assets", kind="assets", host="local", path=str(run / "assets")
+                )
+                parent = agent.write(
+                    "create_scratch", "parent", parent_id=model["id"], parent_sha256=PINS[SAFE]
+                )
                 pg = agent.convert(parent, assets["id"], "parent")
-                child = agent.write("prune_model", "child", id=parent["id"], sha256=parent["sha256"],
-                                    pruning=PERCENTAGES["magnitude-30"])
+                child = agent.write(
+                    "prune_model",
+                    "child",
+                    id=parent["id"],
+                    sha256=parent["sha256"],
+                    pruning=PERCENTAGES["magnitude-30"],
+                )
                 cg = agent.convert(child, assets["id"], "child")
-                require(pg["sha256"] == previous["parent_gguf_sha256"]
-                        and cg["sha256"] == previous["child_gguf_sha256"]
-                        and child["sha256"] == previous["child_safetensors_sha256"], "W12 pin mismatch")
+                require(
+                    pg["sha256"] == previous["parent_gguf_sha256"]
+                    and cg["sha256"] == previous["child_gguf_sha256"]
+                    and child["sha256"] == previous["child_safetensors_sha256"],
+                    "W12 pin mismatch",
+                )
                 check = agent.write("run_checks", "checks-queued", id=child["id"], sha256=child["sha256"])
                 bundle = agent.wait(check, "checks-job")["check_bundle"]
                 report = bundle["measured_report"]
                 ppl = next(m for m in report["metrics"] if m["name"] == "perplexity")
                 for role in ("parent", "child"):
-                    require(math.isclose(ppl[role], previous[f"{role}_perplexity"], rel_tol=1e-9),
-                            f"W12 {role} perplexity mismatch")
+                    require(
+                        math.isclose(ppl[role], previous[f"{role}_perplexity"], rel_tol=1e-9),
+                        f"W12 {role} perplexity mismatch",
+                    )
                 pair = {"a": parent["id"], "b": child["id"]}
                 mcp = agent.call("read_token_loss_diff", **pair)
                 with agent.client.open(agent.base + "/api/diff/token-loss?" + urlencode(pair)) as response:
@@ -99,29 +127,60 @@ def main():
                 save(args.evidence, "token-loss-mcp", mcp)
                 compare_rest_mcp(diff, mcp)
                 digest = sha(run / "state" / "scratch" / child["id"] / "token-loss.v1.json")
-                require(digest == bundle["token_loss"]["sha256"] == diff["artifact_sha256"]
-                        and diff["check_bundle_id"] == bundle["id"]
-                        and diff["heldout_sha256"] == previous["heldout_split_sha256"], "evidence pin mismatch")
-                require(diff["total_tokens"] == previous["predicted_tokens"]
-                        and len(diff["sentences"]) == previous["sentences"], "heldout coverage differs")
+                require(
+                    digest == bundle["token_loss"]["sha256"] == diff["artifact_sha256"]
+                    and diff["check_bundle_id"] == bundle["id"]
+                    and diff["heldout_sha256"] == previous["heldout_split_sha256"],
+                    "evidence pin mismatch",
+                )
+                require(
+                    diff["total_tokens"] == previous["predicted_tokens"]
+                    and len(diff["sentences"]) == previous["sentences"],
+                    "heldout coverage differs",
+                )
                 for entry in diff["sentences"]:
                     expected = previous["per_sentence_logprob_delta"][entry["index"]]
-                    require(math.isclose(entry["logprob_gain"], expected, abs_tol=1e-8),
-                            f"sentence {entry['index']} differs")
+                    require(
+                        math.isclose(entry["logprob_gain"], expected, abs_tol=1e-8),
+                        f"sentence {entry['index']} differs",
+                    )
                 lead = diff["sentences"][0]
-                require(lead["index"] == diff["sentence"] == 5
-                        and round(100 * lead["share_of_net_gain"], 1) == 52.5, "dominant sentence differs")
-                save(args.evidence, "report", {
-                    "qualification": "not release-qualified", "model": "Qwen2.5-0.5B-Instruct",
-                    "pruning": PERCENTAGES["magnitude-30"], "binaries": binaries, "runner_sha256": runner_sha,
-                    "parent_gguf_sha256": pg["sha256"], "child_gguf_sha256": cg["sha256"],
-                    "perplexity": ppl, "total_tokens": diff["total_tokens"],
-                    "total_logprob_gain": diff["total_logprob_gain"], "largest_contributor": lead,
-                    "artifact_sha256": digest, "heldout_sha256": diff["heldout_sha256"],
-                    "rest_matches_mcp": True, "matches_w12_per_sentence": True,
-                })
-                subprocess.run(["node", REPO / "qualification/token_loss_acceptance.mjs",
-                                agent.base, child["id"], args.shots], check=True)
+                require(
+                    lead["index"] == diff["sentence"] == 5
+                    and round(100 * lead["share_of_net_gain"], 1) == 52.5,
+                    "dominant sentence differs",
+                )
+                save(
+                    args.evidence,
+                    "report",
+                    {
+                        "qualification": "not release-qualified",
+                        "model": "Qwen2.5-0.5B-Instruct",
+                        "pruning": PERCENTAGES["magnitude-30"],
+                        "binaries": binaries,
+                        "runner_sha256": runner_sha,
+                        "parent_gguf_sha256": pg["sha256"],
+                        "child_gguf_sha256": cg["sha256"],
+                        "perplexity": ppl,
+                        "total_tokens": diff["total_tokens"],
+                        "total_logprob_gain": diff["total_logprob_gain"],
+                        "largest_contributor": lead,
+                        "artifact_sha256": digest,
+                        "heldout_sha256": diff["heldout_sha256"],
+                        "rest_matches_mcp": True,
+                        "matches_w12_per_sentence": True,
+                    },
+                )
+                subprocess.run(
+                    [
+                        "node",
+                        REPO / "qualification/token_loss_acceptance.mjs",
+                        agent.base,
+                        child["id"],
+                        args.shots,
+                    ],
+                    check=True,
+                )
                 agent.write("discard_scratch", "child-discard", id=child["id"])
                 agent.write("discard_scratch", "parent-discard", id=parent["id"])
             finally:

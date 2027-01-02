@@ -1,4 +1,5 @@
 """Bounded direct I/O for the pinned native PLE CLI."""
+
 import argparse
 from contextlib import ExitStack, contextmanager
 import ctypes as c
@@ -28,12 +29,13 @@ RECEIPT_LIMIT = 1 << 20
 
 @contextmanager
 def buffer(align, stack):
-    target = stack.enter_context(mmap.mmap(-1, BLOCK + align - 1,
-                                          flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS))
+    target = stack.enter_context(
+        mmap.mmap(-1, BLOCK + align - 1, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    )
     address = c.addressof(c.c_char.from_buffer(target))
     gap = -address % align
     c.memset(address + gap, 0, BLOCK)
-    yield memoryview(target)[gap:gap + BLOCK]
+    yield memoryview(target)[gap : gap + BLOCK]
 
 
 def pace(start, n):
@@ -42,6 +44,7 @@ def pace(start, n):
 
 class Reader:
     """Bounded read/seek adapter for pinned parser and witness/scan logic."""
+
     def __init__(self, path, stack, *, fd=None):
         self.path = path
         if path is not None:
@@ -52,8 +55,10 @@ class Reader:
         self.fd = fd
         before = checked_fd(fd, direct=True)
         self.stamp = d.stamp(before)
-        p.check((path is None or self.stamp == d.stamp(initial)) and before.st_uid == os.geteuid(),
-                "direct input identity changed or residency cannot be observed")
+        p.check(
+            (path is None or self.stamp == d.stamp(initial)) and before.st_uid == os.geteuid(),
+            "direct input identity changed or residency cannot be observed",
+        )
         self.size = before.st_size
         self.mem, self.off = d.alignment(self.fd)
         flags = d.extent_flags(self.fd, self.size)
@@ -80,22 +85,26 @@ class Reader:
             if at != self.chunk:
                 start = time.monotonic()
                 old = self.cache.resident(at, n)
-                with self.buf[:((n + self.off - 1) // self.off * self.off)] as buf:
+                with self.buf[: ((n + self.off - 1) // self.off * self.off)] as buf:
                     p.check(os.preadv(self.fd, (buf,), at) == n, "short direct PLE read")
                 new = self.cache.resident(at, n)
-                p.check(not any(b and not a for a, b in zip(old, new)),
-                        f"direct PLE read populated page cache at offset {at}")
+                p.check(
+                    not any(b and not a for a, b in zip(old, new)),
+                    f"direct PLE read populated page cache at offset {at}",
+                )
                 self.chunk = at
                 pace(start, n)
             take = min(end - self.pos, at + n - self.pos)
-            result.extend(self.buf[self.pos - at:self.pos - at + take])
+            result.extend(self.buf[self.pos - at : self.pos - at + take])
             self.pos += take
         return bytes(result)
 
     def unchanged(self):
-        p.check(self.stamp == d.stamp(os.fstat(self.fd)) and
-                (self.path is None or self.stamp == d.stamp(os.stat(self.path, follow_symlinks=False))),
-                f"direct input identity or extent changed: {self.path}")
+        p.check(
+            self.stamp == d.stamp(os.fstat(self.fd))
+            and (self.path is None or self.stamp == d.stamp(os.stat(self.path, follow_symlinks=False))),
+            f"direct input identity or extent changed: {self.path}",
+        )
 
 
 def checked_fd(fd, *, direct=False):
@@ -137,9 +146,11 @@ def publication(st):
 
 def native_spec():
     spec = p.get_spec(None)
-    p.check(hashlib.sha256(p.make_header(spec)).hexdigest()
-            == "7867ed34a78155ebbe85126dcc4024ddf204c5d86e2f26846e1180b6de3659fe",
-            "native PLE canonical header pin mismatch")
+    p.check(
+        hashlib.sha256(p.make_header(spec)).hexdigest()
+        == "7867ed34a78155ebbe85126dcc4024ddf204c5d86e2f26846e1180b6de3659fe",
+        "native PLE canonical header pin mismatch",
+    )
     return spec
 
 
@@ -147,18 +158,22 @@ def bound_receipt(fd):
     st = checked_fd(fd)
     p.check(0 < st.st_size <= RECEIPT_LIMIT, "invalid PLE receipt size")
     raw = os.pread(fd, st.st_size + 1, 0)
-    p.check(len(raw) == st.st_size and d.stamp(os.fstat(fd)) == d.stamp(st),
-            "PLE receipt changed while reading")
+    p.check(
+        len(raw) == st.st_size and d.stamp(os.fstat(fd)) == d.stamp(st), "PLE receipt changed while reading"
+    )
     return json.loads(raw), d.stamp(st)
 
 
 def distinct_inodes(*fds):
-    p.check(len({d.stamp(os.fstat(fd))[:2] for fd in fds}) == len(fds),
-            "PLE inputs must have distinct inodes")
+    p.check(
+        len({d.stamp(os.fstat(fd))[:2] for fd in fds}) == len(fds), "PLE inputs must have distinct inodes"
+    )
 
 
 def only_inherited(fds):
-    p.check(len(set(fds)) == len(fds) and all(fd >= 3 for fd in fds), "expected distinct inherited descriptors")
+    p.check(
+        len(set(fds)) == len(fds) and all(fd >= 3 for fd in fds), "expected distinct inherited descriptors"
+    )
     actual = set()
     for name in os.listdir("/proc/self/fd"):
         fd = int(name)
@@ -197,7 +212,7 @@ class Output:
         view = memoryview(data)
         while view:
             n = min(BLOCK - self.used, len(view))
-            self.buf[self.used:self.used + n] = view[:n]
+            self.buf[self.used : self.used + n] = view[:n]
             self.used += n
             view = view[n:]
             if self.used == BLOCK:
@@ -208,14 +223,16 @@ class Output:
         p.check(self.at + self.used == length, "companion coverage mismatch")
         if self.used:
             padded = (self.used + self.off - 1) // self.off * self.off
-            self.buf[self.used:padded] = bytes(padded - self.used)
+            self.buf[self.used : padded] = bytes(padded - self.used)
             self._write(padded)
         os.ftruncate(self.fd, length)
         os.fsync(self.fd)
         with d.CachedFile(self.fd, length) as cache:
             for at in range(0, length, BLOCK):
-                p.check(not any(cache.resident(at, min(BLOCK, length - at))),
-                        "companion fsync or truncate populated page cache")
+                p.check(
+                    not any(cache.resident(at, min(BLOCK, length - at))),
+                    "companion fsync or truncate populated page cache",
+                )
         p.check(os.fstat(self.fd).st_size == length, "wrong final companion size")
 
 
@@ -229,16 +246,25 @@ def sync_dir(path):
 
 def extract(args, spec):
     if not args.fixture:
-        p.check(args.output.name == FINAL and args.receipt.name == RECEIPT, "use canonical native output and receipt names")
-    p.check(not os.path.lexists(args.output) and not os.path.lexists(args.receipt)
-            and args.output.resolve() != args.receipt.resolve(), "output or receipt already exists or collides")
+        p.check(
+            args.output.name == FINAL and args.receipt.name == RECEIPT,
+            "use canonical native output and receipt names",
+        )
+    p.check(
+        not os.path.lexists(args.output)
+        and not os.path.lexists(args.receipt)
+        and args.output.resolve() != args.receipt.resolve(),
+        "output or receipt already exists or collides",
+    )
     hdr = p.make_header(spec)
     with ExitStack() as stack:
         donor = Reader(args.donor, stack)
         p.check(donor.size == spec["donor"]["size_bytes"], "donor length mismatch")
         start = p.check_donor(donor, spec)
-        with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp, \
-                tempfile.NamedTemporaryFile(dir=args.receipt.parent) as rec:
+        with (
+            tempfile.TemporaryDirectory(dir=args.output.parent) as tmp,
+            tempfile.NamedTemporaryFile(dir=args.receipt.parent) as rec,
+        ):
             part = Path(tmp) / "companion"
             fd = os.open(part, os.O_RDWR | os.O_DIRECT | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
             try:
@@ -276,23 +302,34 @@ def extract(args, spec):
 
 
 def verify_inputs(out, donor, receipt, spec, fixture, *, require_local_publication=False):
-    p.check(isinstance(receipt, dict) and receipt.get("mode") == ("fixture" if fixture else "native"),
-            "expected a native PLE receipt" if not fixture else "wrong receipt mode")
+    p.check(
+        isinstance(receipt, dict) and receipt.get("mode") == ("fixture" if fixture else "native"),
+        "expected a native PLE receipt" if not fixture else "wrong receipt mode",
+    )
     p.check(donor.size == spec["donor"]["size_bytes"], "donor length mismatch")
     if not fixture:
         record = receipt.get("publication")
-        p.check(isinstance(record, dict) and set(record) == {"dev", "ino", "bytes", "mtime_ns"}
-                and all(type(x) is int and x >= 0 for x in record.values())
-                and record["bytes"] == p.ALIGN + spec["coverage"]["emitted_rows"] * p.ROW_BYTES,
-                "invalid native PLE publication record")
+        p.check(
+            isinstance(record, dict)
+            and set(record) == {"dev", "ino", "bytes", "mtime_ns"}
+            and all(type(x) is int and x >= 0 for x in record.values())
+            and record["bytes"] == p.ALIGN + spec["coverage"]["emitted_rows"] * p.ROW_BYTES,
+            "invalid native PLE publication record",
+        )
         if require_local_publication:
-            p.check(record == publication(os.fstat(out.fileno())),
-                    "PLE publication identity does not match the held companion")
+            p.check(
+                record == publication(os.fstat(out.fileno())),
+                "PLE publication identity does not match the held companion",
+            )
     hdr = p.make_header(spec)
     rows = spec["coverage"]["emitted_rows"]
     meta, table, start = p.read_header(out, p.ALIGN)
-    p.check(meta.get("general.architecture") == "strata-ple" and start == p.ALIGN
-            and table == {p.TENSOR: ([128, rows], 20, 0)}, "not an exact v3 native IQ4_NL companion")
+    p.check(
+        meta.get("general.architecture") == "strata-ple"
+        and start == p.ALIGN
+        and table == {p.TENSOR: ([128, rows], 20, 0)},
+        "not an exact v3 native IQ4_NL companion",
+    )
     p.check(out.size == p.ALIGN + rows * p.ROW_BYTES, "companion coverage mismatch (truncated or padded)")
     p.check(out.read(p.ALIGN) == hdr, "companion header differs from pinned metadata")
     p.check_witnesses(out, start, spec)
@@ -300,8 +337,10 @@ def verify_inputs(out, donor, receipt, spec, fixture, *, require_local_publicati
     want = p.make_receipt(spec, fixture, digest)
     if not fixture:
         want["publication"] = record
-    p.check(json.dumps(receipt, sort_keys=True) == json.dumps(want, sort_keys=True),
-            "receipt binding or output digest mismatch")
+    p.check(
+        json.dumps(receipt, sort_keys=True) == json.dumps(want, sort_keys=True),
+        "receipt binding or output digest mismatch",
+    )
     start = p.check_donor(donor, spec)
     p.check(p.scan_donor(donor, spec, start, hdr) == digest, "companion differs from exact donor prefix")
     out.unchanged()
@@ -319,8 +358,10 @@ def verify(args, spec):
         out, donor = Reader(args.output, stack), Reader(args.donor, stack)
         distinct_inodes(out.fileno(), donor.fileno(), rec)
         digest = verify_inputs(out, donor, receipt, spec, bool(args.fixture))
-        p.check(d.stamp(os.fstat(rec)) == before == d.stamp(os.stat(args.receipt, follow_symlinks=False)),
-                "PLE receipt identity changed")
+        p.check(
+            d.stamp(os.fstat(rec)) == before == d.stamp(os.stat(args.receipt, follow_symlinks=False)),
+            "PLE receipt identity changed",
+        )
     print(digest)
 
 
@@ -338,8 +379,10 @@ def verify_fds(args, spec):
     receipt, before = bound_receipt(fds[2])
     p.check(isinstance(receipt, dict) and receipt.get("mode") == "native", "expected a native PLE receipt")
     p.check(os.fstat(fds[0]).st_size == spec["donor"]["size_bytes"], "donor length mismatch")
-    p.check(receipt.get("publication") == publication(os.fstat(fds[1])),
-            "PLE publication identity does not match the held companion")
+    p.check(
+        receipt.get("publication") == publication(os.fstat(fds[1])),
+        "PLE publication identity does not match the held companion",
+    )
     with ExitStack() as stack:
         donor, out = (Reader(None, stack, fd=fd) for fd in fds[:2])
         digest = verify_inputs(out, donor, receipt, spec, False, require_local_publication=True)
@@ -374,8 +417,12 @@ def main():
     pa = sub.add_parser("verify-fd", allow_abbrev=False)
     for flag in ("donor-fd", "output-fd", "receipt-fd"):
         pa.add_argument("--" + flag, type=int, required=True)
-    pa.add_argument("--spec-fd", type=int, default=-1,
-                    help="descriptor of an operator per-source PLE spec; default is the pinned native spec")
+    pa.add_argument(
+        "--spec-fd",
+        type=int,
+        default=-1,
+        help="descriptor of an operator per-source PLE spec; default is the pinned native spec",
+    )
     a = cli.parse_args()
     try:
         fixture = getattr(a, "fixture", None)

@@ -1,4 +1,5 @@
 """Development fixtures for the offline pairing CLI; no inference is run."""
+
 import json
 from pathlib import Path
 import subprocess
@@ -15,49 +16,99 @@ DATA = CLI.parent.parent / "crates/eval/data/gsm8k-test.jsonl"
 def build_side(root, side, replies, source, *, synthetic=False, baseline=False):
     identity = {"source_sha256": source, "synthetic": synthetic}
     if baseline and not synthetic:
-        identity["provenance"] = {"method": "operator-bf16-endpoint", "baseline_source": "endpoint",
-                                  "runtime_id": "bf16-a", "model": "same-alias",
-                                  "source_evidence": "matched-response-headers"}
+        identity["provenance"] = {
+            "method": "operator-bf16-endpoint",
+            "baseline_source": "endpoint",
+            "runtime_id": "bf16-a",
+            "model": "same-alias",
+            "source_evidence": "matched-response-headers",
+        }
     elif synthetic or baseline:
         identity["provenance"] = {"method": "imported-predictions", "import_sha256": "e" * 64}
     else:
         identity["provenance"] = {
-            "source_sha256": source, "manifest_sha256": "b" * 64,
+            "source_sha256": source,
+            "manifest_sha256": "b" * 64,
             "tokenizer": [{"path": "tokenizer/tokenizer.json", "sha256": "c" * 64}],
             "load_proof": {
-                "schema": "halogen-linux-engine-load-v1", "image_id": "sha256:" + "d" * 64,
+                "schema": "halogen-linux-engine-load-v1",
+                "image_id": "sha256:" + "d" * 64,
                 "container_id": "f" * 64,
-                "qualification": {"schema": "halogen-hgn-preflight-v1", "format": "ht43", "files": [
-                    {"role": "checkpoint", "path": "/worker/bundle/model.hgn", "sha256": "a" * 64,
-                     "hgn_model_id": "qwen3.8-flash-next-ht43", "identity": {
-                         "bytes": 120, "dev_major": 8, "dev_minor": 0, "inode": 20,
-                         "modified": [0, 0], "changed": [0, 0],
-                     }},
-                ]},
-                "observation": {"engine_pid": 2, "start_ticks": 1, "listener_inode": 2,
-                                "mapped": [{"path": "/brewery-checkpoint.hgn", "major": 8,
-                                            "minor": 0, "inode": 20, "bytes": 120}]},
+                "qualification": {
+                    "schema": "halogen-hgn-preflight-v1",
+                    "format": "ht43",
+                    "files": [
+                        {
+                            "role": "checkpoint",
+                            "path": "/worker/bundle/model.hgn",
+                            "sha256": "a" * 64,
+                            "hgn_model_id": "qwen3.8-flash-next-ht43",
+                            "identity": {
+                                "bytes": 120,
+                                "dev_major": 8,
+                                "dev_minor": 0,
+                                "inode": 20,
+                                "modified": [0, 0],
+                                "changed": [0, 0],
+                            },
+                        },
+                    ],
+                },
+                "observation": {
+                    "engine_pid": 2,
+                    "start_ticks": 1,
+                    "listener_inode": 2,
+                    "mapped": [
+                        {"path": "/brewery-checkpoint.hgn", "major": 8, "minor": 0, "inode": 20, "bytes": 120}
+                    ],
+                },
             },
         }
     qs = list(map(json.loads, DATA.read_bytes().splitlines()))
-    text = [("private fixture reasoning\n" + q["answer"].splitlines()[-1]) if x is True else x
-            for q, x in zip(qs, replies + ["unparsed"] * len(qs))]
-    predictions = [{"id": i, "question_sha256": digest(q["question"].encode()), "text": completion}
-                   for i, (q, completion) in enumerate(zip(qs, text), 1)]
+    text = [
+        ("private fixture reasoning\n" + q["answer"].splitlines()[-1]) if x is True else x
+        for q, x in zip(qs, replies + ["unparsed"] * len(qs))
+    ]
+    predictions = [
+        {"id": i, "question_sha256": digest(q["question"].encode()), "text": completion}
+        for i, (q, completion) in enumerate(zip(qs, text), 1)
+    ]
     correct = sum(answer(t) == answer(q["answer"]) for q, t in zip(qs, text))
-    score = {"total": len(qs), "correct": correct, "unparsed": sum(answer(t) is None for t in text),
-             "accuracy_basis_points": (correct * 10_000 + len(qs) // 2) // len(qs)}
+    score = {
+        "total": len(qs),
+        "correct": correct,
+        "unparsed": sum(answer(t) is None for t in text),
+        "accuracy_basis_points": (correct * 10_000 + len(qs) // 2) // len(qs),
+    }
     kind = "baseline" if baseline else "evaluate"
     ident = f"12345678-1234-1234-1234-{1 if side == 'left' else 2:012}"
-    envelope = {"schema": "brewery-gsm8k-predictions-v1", "dataset_sha256": DATASET["sha256"],
-                "protocol_id": PROTOCOL, "predictions": predictions, **identity}
-    job = {"id": ident, "kind": kind, "state": "succeeded", "has_result": True, "cancel_requested": False,
-           "host": "worker", "created_at": 1, "updated_at": 2,
-           "events": [{"state": s} for s in ("queued", "running", "succeeded")],
-           "options": ({"baseline_source": "endpoint"} if baseline and not synthetic else {}),
-           "input_ids": [] if baseline and not synthetic else ["12222222-1234-1234-1234-123456789012"],
-           "result": {"kind": kind, "dataset": DATASET, "protocol_id": PROTOCOL,
-                      "score": score, "identity": identity}}
+    envelope = {
+        "schema": "brewery-gsm8k-predictions-v1",
+        "dataset_sha256": DATASET["sha256"],
+        "protocol_id": PROTOCOL,
+        "predictions": predictions,
+        **identity,
+    }
+    job = {
+        "id": ident,
+        "kind": kind,
+        "state": "succeeded",
+        "has_result": True,
+        "cancel_requested": False,
+        "host": "worker",
+        "created_at": 1,
+        "updated_at": 2,
+        "events": [{"state": s} for s in ("queued", "running", "succeeded")],
+        "options": ({"baseline_source": "endpoint"} if baseline and not synthetic else {}),
+        "input_ids": [] if baseline and not synthetic else ["12222222-1234-1234-1234-123456789012"],
+        "result": {
+            "kind": kind,
+            "dataset": DATASET,
+            "protocol_id": PROTOCOL,
+            "score": score,
+            "identity": identity,
+        },
+    }
     return root, side, job, envelope
 
 
@@ -66,9 +117,12 @@ def write_side(side_fixture):
     pred_path = root / f"{side}.predictions.json"
     data = json.dumps(envelope).encode()
     pred_path.write_bytes(data)
-    job["result"]["artifact"] = {"path": f"/worker/{pred_path.name}",
-                                "kind": "gsm8k-baseline" if job["kind"] == "baseline" else "gsm8k-evaluation",
-                                "sha256": digest(data), "bytes": len(data)}
+    job["result"]["artifact"] = {
+        "path": f"/worker/{pred_path.name}",
+        "kind": "gsm8k-baseline" if job["kind"] == "baseline" else "gsm8k-evaluation",
+        "sha256": digest(data),
+        "bytes": len(data),
+    }
     job_path = root / f"{side}.job.json"
     job_path.write_text(json.dumps(job))
     return job_path, pred_path
@@ -79,17 +133,35 @@ class PairedQuality(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="paired-quality-test-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.left = build_side(self.root, "left", [True, True, "unparsed", "#### 999999", True],
-                               "a" * 64, baseline=True)
-        self.right = build_side(self.root, "right", [True, "unparsed", True, "#### 999998", "unparsed",
-                                                    True, True, True], "9" * 64)
+        self.left = build_side(
+            self.root, "left", [True, True, "unparsed", "#### 999999", True], "a" * 64, baseline=True
+        )
+        self.right = build_side(
+            self.root,
+            "right",
+            [True, "unparsed", True, "#### 999998", "unparsed", True, True, True],
+            "9" * 64,
+        )
 
     def call(self, left=None, right=None):
         lj, lp = left or write_side(self.left)
         rj, rp = right or write_side(self.right)
-        return subprocess.run([sys.executable, "-B", str(CLI), str(lj), str(rj),
-                               "--left-predictions", str(lp), "--right-predictions", str(rp)],
-                              capture_output=True, text=True, check=False)
+        return subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(CLI),
+                str(lj),
+                str(rj),
+                "--left-predictions",
+                str(lp),
+                "--right-predictions",
+                str(rp),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
 
     def test_exact_ordered_transitions_and_linkage(self):
         cp = self.call()
@@ -100,8 +172,9 @@ class PairedQuality(unittest.TestCase):
         self.assertEqual(r["schema"], "brewery-paired-quality-v1")
         self.assertEqual(r["left"]["job_id"], self.left[2]["id"])
         self.assertEqual(r["right"]["job_id"], self.right[2]["id"])
-        self.assertEqual(r["transitions"], {"both_correct": 1, "both_incorrect": 1312,
-                                           "improvements": 4, "regressions": 2})
+        self.assertEqual(
+            r["transitions"], {"both_correct": 1, "both_incorrect": 1312, "improvements": 4, "regressions": 2}
+        )
         self.assertEqual(r["improvement_ids"], [3, 6, 7, 8])
         self.assertEqual(r["regression_ids"], [2, 5])
         self.assertEqual(r["parsed_answer_change_ids"], [2, 3, 4, 5, 6, 7, 8])

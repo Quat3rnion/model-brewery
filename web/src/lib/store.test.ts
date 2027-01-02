@@ -4,13 +4,31 @@ import { feed } from './feed';
 import { Brewery, MAX_LEFT_JOBS, MAX_OLDER_JOBS } from './store.svelte';
 import type { BrewState, JobDetail, JobSummary } from './types';
 
-const job = (id: string, state: string, extra = {}): JobSummary => ({ id, kind: 'inspect', state, input_ids: [], ...extra });
-const detail = (id: string, state: string, result?: unknown): JobDetail => ({ ...job(id, state), result });
-const snapshot = (jobs: JobSummary[], extra = {}): BrewState => ({ hosts: [{ id: 'h' }], models: [], prompts: [], jobs, event_cursor: 1, ...extra });
+const job = (id: string, state: string, extra = {}): JobSummary => ({
+  id,
+  kind: 'inspect',
+  state,
+  input_ids: [],
+  ...extra,
+});
+const detail = (id: string, state: string, result?: unknown): JobDetail => ({
+  ...job(id, state),
+  result,
+});
+const snapshot = (jobs: JobSummary[], extra = {}): BrewState => ({
+  hosts: [{ id: 'h' }],
+  models: [],
+  prompts: [],
+  jobs,
+  event_cursor: 1,
+  ...extra,
+});
 
 const state = vi.spyOn(api, 'state');
 const read = vi.spyOn(api, 'job');
-beforeEach(() => { vi.useFakeTimers(); });
+beforeEach(() => {
+  vi.useFakeTimers();
+});
 afterEach(() => {
   vi.useRealTimers();
   state.mockReset();
@@ -30,7 +48,9 @@ describe('state polls', () => {
     const before = store.state!;
     await store.refresh();
     expect(store.state).toBe(before);
-    state.mockResolvedValue(snapshot([job('a', 'succeeded'), job('b', 'succeeded')], { event_cursor: 2 }));
+    state.mockResolvedValue(
+      snapshot([job('a', 'succeeded'), job('b', 'succeeded')], { event_cursor: 2 }),
+    );
     await store.refresh();
     expect(store.state!.jobs[0]).toBe(before.jobs[0]);
     expect(store.state!.jobs[1].state).toBe('succeeded');
@@ -58,14 +78,21 @@ describe('state polls', () => {
 
 describe('jobs older than the snapshot', () => {
   const page = vi.spyOn(api, 'jobs');
-  afterEach(() => { page.mockReset(); });
+  afterEach(() => {
+    page.mockReset();
+  });
   it('gets a wanted job once, and remembers an ID that does not exist', async () => {
     const store = await loaded([job('b', 'succeeded', { created_at: 2 })]);
     store.want(['a']);
     expect(page).not.toHaveBeenCalled();
-    state.mockImplementation(async () => snapshot([job('b', 'succeeded', { created_at: 2 })], { ended_jobs_total: 3 }));
+    state.mockImplementation(async () =>
+      snapshot([job('b', 'succeeded', { created_at: 2 })], { ended_jobs_total: 3 }),
+    );
     await store.refresh();
-    page.mockImplementation(async ({ prefix }) => ({ next_cursor: null, jobs: prefix === 'a' ? [job('a', 'succeeded', { created_at: 1 })] : [] }));
+    page.mockImplementation(async ({ prefix }) => ({
+      next_cursor: null,
+      jobs: prefix === 'a' ? [job('a', 'succeeded', { created_at: 1 })] : [],
+    }));
     for (let i = 0; i < 3; i++) {
       store.want(['a', 'gone', 'b', null]);
       await vi.advanceTimersByTimeAsync(0);
@@ -92,12 +119,21 @@ describe('jobs older than the snapshot', () => {
     expect(store.lookupErrors.a).toBeUndefined();
   });
   it('keeps an ended job that leaves the snapshot and gets the end of an active one', async () => {
-    const store = await loaded([job('a', 'succeeded', { created_at: 1 }), job('b', 'running', { created_at: 2 })]);
+    const store = await loaded([
+      job('a', 'succeeded', { created_at: 1 }),
+      job('b', 'running', { created_at: 2 }),
+    ]);
     page.mockResolvedValue({ next_cursor: null, jobs: [job('b', 'failed', { created_at: 2 })] });
-    state.mockImplementation(async () => snapshot([job('c', 'succeeded', { created_at: 3 })], { ended_jobs_total: 3 }));
+    state.mockImplementation(async () =>
+      snapshot([job('c', 'succeeded', { created_at: 3 })], { ended_jobs_total: 3 }),
+    );
     await store.refresh();
     await vi.advanceTimersByTimeAsync(0);
-    expect(store.jobs.map((j) => [j.id, j.state])).toEqual([['a', 'succeeded'], ['b', 'failed'], ['c', 'succeeded']]);
+    expect(store.jobs.map((j) => [j.id, j.state])).toEqual([
+      ['a', 'succeeded'],
+      ['b', 'failed'],
+      ['c', 'succeeded'],
+    ]);
   });
 });
 
@@ -125,7 +161,12 @@ describe('loadJob', () => {
   it('keeps the record of the newest request, not of the last answer', async () => {
     const store = await loaded([job('a', 'running')]);
     let answerOld!: (d: JobDetail) => void;
-    read.mockImplementationOnce(() => new Promise((r) => { answerOld = r; }));
+    read.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          answerOld = r;
+        }),
+    );
     const old = store.loadJob('a', true);
     state.mockResolvedValue(snapshot([job('a', 'succeeded')]));
     await store.refresh();
@@ -197,7 +238,11 @@ describe('idle ticks and bounded caches', () => {
     );
     state.mockResolvedValue(snapshot(batch, { ended_jobs_total: MAX_LEFT_JOBS + 100 }));
     await store.refresh();
-    state.mockResolvedValue(snapshot([job('now', 'succeeded', { created_at: MAX_LEFT_JOBS + 100 })], { ended_jobs_total: MAX_LEFT_JOBS + 100 }));
+    state.mockResolvedValue(
+      snapshot([job('now', 'succeeded', { created_at: MAX_LEFT_JOBS + 100 })], {
+        ended_jobs_total: MAX_LEFT_JOBS + 100,
+      }),
+    );
     await store.refresh();
     expect(store.recent.length).toBe(MAX_LEFT_JOBS + 1);
     expect(store.recent.some((j) => j.id === 'left-0')).toBe(false);

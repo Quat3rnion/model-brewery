@@ -5,6 +5,7 @@ three synthetic shards carrying only the 31 MTP tensors, and a synthetic HGN
 whose quantized payloads are authored with the pinned vendor codec so a
 faithful payload must pass and any foreign payload must be rejected.
 """
+
 import hashlib
 import json
 from pathlib import Path
@@ -92,10 +93,14 @@ def encode_payload(name, values):
 
 def write_evidence(root):
     # Evidence is keyed by source names; the two experts drop the HGN `.weight` suffix.
-    (root / "model.safetensors.header.json").write_bytes(json.dumps(
-        {mtp.source_name(n): dict(dtype="BF16", shape=list(SHAPES[n]), data_offsets=[0, 0])
-         for n in SHAPES}
-    ).encode())
+    (root / "model.safetensors.header.json").write_bytes(
+        json.dumps(
+            {
+                mtp.source_name(n): dict(dtype="BF16", shape=list(SHAPES[n]), data_offsets=[0, 0])
+                for n in SHAPES
+            }
+        ).encode()
+    )
 
 
 def write_source(root):
@@ -111,8 +116,9 @@ def write_source(root):
             # Source shards always hold BF16 bytes; quantization exists only in HGN.
             values = source_values(name)
             raw = (values.view(np.uint32) >> 16).astype("<u2").tobytes()
-            header[mtp.source_name(name)] = dict(dtype="BF16", shape=list(SHAPES[name]),
-                                                  data_offsets=[len(data), len(data) + len(raw)])
+            header[mtp.source_name(name)] = dict(
+                dtype="BF16", shape=list(SHAPES[name]), data_offsets=[len(data), len(data) + len(raw)]
+            )
             data += raw
         raw_header = json.dumps(header, separators=(",", ":")).encode()
         raw_header += b" " * (-len(raw_header) % 8)
@@ -134,17 +140,24 @@ def write_hgn(payloads, tamper=None, rename=None, store=None, shape=None, break_
     base = align(table + count * ENTRY.size)
     offset, blobs = base, []
     for entry_name, entry_store, entry_shape, payload in rows:
-        rows_entry = ENTRY.pack(entry_name.encode("ascii"), entry_store[0], len(entry_shape),
-                                *entry_shape, *([0] * (4 - len(entry_shape))),
-                                offset, len(payload),
-                                xor32(payload) ^ (0xFFFFFFFF if break_checksum else 0),
-                                entry_store[1])
+        rows_entry = ENTRY.pack(
+            entry_name.encode("ascii"),
+            entry_store[0],
+            len(entry_shape),
+            *entry_shape,
+            *([0] * (4 - len(entry_shape))),
+            offset,
+            len(payload),
+            xor32(payload) ^ (0xFFFFFFFF if break_checksum else 0),
+            entry_store[1],
+        )
         offsets[entry_name] = (offset, len(payload))
         offset = align(offset + len(payload))
         blobs.append(rows_entry)
     end = max((off + size for off, size in offsets.values()), default=base)
-    data = bytearray(HEADER.pack(b"HGN1", 2, count, table, base, end,
-                                 mtp.MODEL_ID.encode("ascii").ljust(64, b"\0")))
+    data = bytearray(
+        HEADER.pack(b"HGN1", 2, count, table, base, end, mtp.MODEL_ID.encode("ascii").ljust(64, b"\0"))
+    )
     data += b"\0" * (table - len(data))
     for entry in blobs:
         data += entry
@@ -160,7 +173,7 @@ def tamper_q8g64_group(payload, k, row):
     """Force every code of one row-wide group to 255 (max level)."""
     stride = k + k // 16
     out = bytearray(payload)
-    out[row * stride:row * stride + k] = bytes([255]) * k
+    out[row * stride : row * stride + k] = bytes([255]) * k
     return bytes(out)
 
 
@@ -168,7 +181,7 @@ def tamper_q4c_codes(payload, codes_per_row, row, code):
     out = bytearray(payload)
     packed = code | (code << 4)
     start = 64 + row * codes_per_row
-    out[start:start + codes_per_row] = bytes([packed]) * codes_per_row
+    out[start : start + codes_per_row] = bytes([packed]) * codes_per_row
     return bytes(out)
 
 
@@ -206,11 +219,16 @@ class Qwen4HgnMtp(unittest.TestCase):
         if INVENTORY.exists():
             inventory = json.loads(INVENTORY.read_bytes())["tensors"]
             pinned = {k: v for k, v in inventory.items() if k.startswith("mtp.")}
-            self.assertEqual({k: (v["store"], v["variant"]) for k, v in pinned.items()},
-                             {k: tuple(v) for k, v in mtp.EXPECTED.items()})
+            self.assertEqual(
+                {k: (v["store"], v["variant"]) for k, v in pinned.items()},
+                {k: tuple(v) for k, v in mtp.EXPECTED.items()},
+            )
             for name, record in pinned.items():
-                self.assertEqual(reference[mtp.source_name(name)][1], tuple(record["shape"]),
-                                 f"pinned inventory geometry disagrees with evidence: {name}")
+                self.assertEqual(
+                    reference[mtp.source_name(name)][1],
+                    tuple(record["shape"]),
+                    f"pinned inventory geometry disagrees with evidence: {name}",
+                )
 
     def test_parity_accepts_faithful_payload(self):
         report = mtp.verify(self.source, self.build(), self.evidence)
@@ -224,27 +242,32 @@ class Qwen4HgnMtp(unittest.TestCase):
 
     def test_bf16_payload_tamper_rejected(self):
         name = "mtp.layers.0.mlp.gate.weight"
+
         def flip(payload):
             out = bytearray(payload)
             out[0] ^= 0x01
             return bytes(out)
+
         with self.assertRaisesRegex(ValueError, "parity"):
             mtp.verify(self.source, self.build(tamper={name: flip}), self.evidence)
 
     def test_q8g64_foreign_codes_rejected(self):
         name = "mtp.layers.0.self_attn.k_proj.weight"
         with self.assertRaisesRegex(ValueError, "parity"):
-            mtp.verify(self.source, self.build(
-                tamper={name: lambda p: tamper_q8g64_group(p, 64, 0)}), self.evidence)
+            mtp.verify(
+                self.source, self.build(tamper={name: lambda p: tamper_q8g64_group(p, 64, 0)}), self.evidence
+            )
 
     def test_q4cp_foreign_codes_rejected(self):
         name = "mtp.layers.0.mlp.experts.down_proj.weight"
         with self.assertRaisesRegex(ValueError, "parity"):
-            mtp.verify(self.source, self.build(
-                tamper={name: lambda p: tamper_q4c_codes(p, 16, 0, 15)}), self.evidence)
+            mtp.verify(
+                self.source,
+                self.build(tamper={name: lambda p: tamper_q4c_codes(p, 16, 0, 15)}),
+                self.evidence,
+            )
 
     def test_checksum_tamper_rejected(self):
-        name = "mtp.pre_fc_norm_embedding.weight"
         with self.assertRaisesRegex(ValueError, "checksum"):
             mtp.verify(self.source, self.build(break_checksum=True), self.evidence)
 
@@ -256,8 +279,7 @@ class Qwen4HgnMtp(unittest.TestCase):
     def test_expert_requires_weight_suffix(self):
         name = "mtp.layers.0.mlp.experts.down_proj.weight"
         with self.assertRaisesRegex(ValueError, "missing"):
-            mtp.verify(self.source, self.build(rename={name: mtp.source_name(name)}),
-                       self.evidence)
+            mtp.verify(self.source, self.build(rename={name: mtp.source_name(name)}), self.evidence)
 
     def test_shape_mismatch_rejected(self):
         name = "mtp.layers.0.self_attn.k_norm.weight"

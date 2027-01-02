@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { codecTransitions, MAX_FILE_BYTES, parseReportText, readFileBounded, signedBytes, topExperts, usageCoverage } from './calibration';
+import {
+  codecTransitions,
+  MAX_FILE_BYTES,
+  parseReportText,
+  readFileBounded,
+  signedBytes,
+  topExperts,
+  usageCoverage,
+} from './calibration';
 
 const usage = () => ({
   schema: 'brewery-expert-usage-v1',
@@ -7,14 +15,40 @@ const usage = () => ({
   runtime: { name: 'halogen' },
   tokenizer: { sha256: 'b'.repeat(64) },
   traces: [{ sha256: 'c'.repeat(64), prefill_tokens: 12, decode_tokens: 20 }],
-  totals: { trace_count: 1, prefill_tokens: 12, decode_tokens: 20, observed_positions: 60, missing_positions: 4, selections: 480 },
+  totals: {
+    trace_count: 1,
+    prefill_tokens: 12,
+    decode_tokens: 20,
+    observed_positions: 60,
+    missing_positions: 4,
+    selections: 480,
+  },
   layers: [
     {
       layer: 1,
-      prefill: { observed_positions: 12, missing_positions: 0, selections: 96, experts: [{ expert: 7, selections: 10, observed_positions: 12, selection_fraction: 0.8333, weight_samples: 10, weight_sum: 2.5, weight_mean: 0.25 }] },
+      prefill: {
+        observed_positions: 12,
+        missing_positions: 0,
+        selections: 96,
+        experts: [
+          {
+            expert: 7,
+            selections: 10,
+            observed_positions: 12,
+            selection_fraction: 0.8333,
+            weight_samples: 10,
+            weight_sum: 2.5,
+            weight_mean: 0.25,
+          },
+        ],
+      },
       decode: { observed_positions: 16, missing_positions: 4, selections: 128, experts: [] },
     },
-    { layer: 0, prefill: { observed_positions: 12, missing_positions: 0, selections: 96, experts: [] }, decode: null },
+    {
+      layer: 0,
+      prefill: { observed_positions: 12, missing_positions: 0, selections: 96, experts: [] },
+      decode: null,
+    },
   ],
   caveats: ['Positions without routing capture are missing, not zero.'],
 });
@@ -23,7 +57,11 @@ const preview = () => ({
   schema: 'brewery.profile_preview.v1',
   executable: false,
   release_eligible: false,
-  source_compatibility: { status: 'metadata_only', weight_identity: 'unverified', matching_metadata: { source_format: 'hf', source_dtypes: { Bf16: 3 } } },
+  source_compatibility: {
+    status: 'metadata_only',
+    weight_identity: 'unverified',
+    matching_metadata: { source_format: 'hf', source_dtypes: { Bf16: 3 } },
+  },
   limits: ['Changes only; unchanged tensors are omitted.'],
   resolved_recipe_sha256: 'd'.repeat(64),
   resolved_recipe: {
@@ -31,11 +69,41 @@ const preview = () => ({
     base: { profile: 'v2', identity: 'x', plan_sha256: 'e'.repeat(64) },
     alternate: { profile: 'ht43', identity: 'y', plan_sha256: 'f'.repeat(64) },
     changes: [
-      { filename: 'w-0001.hgn', tensor: 'blk.3.ffn_down', layer: 3, role: 'ffn_down', kind: 'override', before: { encoding: 'q4cp', shape: [4096, 1536], payload_bytes: 3_000_000 }, after: { encoding: 'ht', shape: [4096, 1536], payload_bytes: 2_000_000 } },
-      { filename: 'w-0001.hgn', tensor: 'blk.3.ffn_down.scale', layer: 3, role: 'scale', kind: 'companion', before: { encoding: 'f16', shape: [2048], payload_bytes: 4096 }, after: { encoding: 'f16', shape: [4096], payload_bytes: 8192 } },
+      {
+        filename: 'w-0001.hgn',
+        tensor: 'blk.3.ffn_down',
+        layer: 3,
+        role: 'ffn_down',
+        kind: 'override',
+        before: { encoding: 'q4cp', shape: [4096, 1536], payload_bytes: 3_000_000 },
+        after: { encoding: 'ht', shape: [4096, 1536], payload_bytes: 2_000_000 },
+      },
+      {
+        filename: 'w-0001.hgn',
+        tensor: 'blk.3.ffn_down.scale',
+        layer: 3,
+        role: 'scale',
+        kind: 'companion',
+        before: { encoding: 'f16', shape: [2048], payload_bytes: 4096 },
+        after: { encoding: 'f16', shape: [4096], payload_bytes: 8192 },
+      },
     ],
   },
-  size: { base_hgn_bytes: 10_000_000, predicted_hgn_bytes: 9_004_096, delta_hgn_bytes: -995_904, files: [{ filename: 'w-0001.hgn', base_hgn_bytes: 10_000_000, predicted_hgn_bytes: 9_004_096, delta_hgn_bytes: -995_904, base_overhead_bytes: 512, predicted_overhead_bytes: 512 }] },
+  size: {
+    base_hgn_bytes: 10_000_000,
+    predicted_hgn_bytes: 9_004_096,
+    delta_hgn_bytes: -995_904,
+    files: [
+      {
+        filename: 'w-0001.hgn',
+        base_hgn_bytes: 10_000_000,
+        predicted_hgn_bytes: 9_004_096,
+        delta_hgn_bytes: -995_904,
+        base_overhead_bytes: 512,
+        predicted_overhead_bytes: 512,
+      },
+    ],
+  },
 });
 
 describe('report detection', () => {
@@ -49,21 +117,47 @@ describe('report detection', () => {
     if (r.kind !== 'usage') return;
     expect(r.report.layers.map((l) => l.layer)).toEqual([0, 1]);
     expect(r.report.layers[0].decode).toBeNull();
-    expect(r.report.layers[1].prefill?.experts[0]).toMatchObject({ expert: 7, selection_fraction: 0.8333, weight_mean: 0.25 });
-    expect(r.report.identity.model).toEqual([['name', 'qwen3-30b-a3b'], ['sha256', 'a'.repeat(64)]]);
+    expect(r.report.layers[1].prefill?.experts[0]).toMatchObject({
+      expert: 7,
+      selection_fraction: 0.8333,
+      weight_mean: 0.25,
+    });
+    expect(r.report.identity.model).toEqual([
+      ['name', 'qwen3-30b-a3b'],
+      ['sha256', 'a'.repeat(64)],
+    ]);
   });
   it('reads a profile preview and never reports it as runnable', () => {
-    const r = parseReportText(JSON.stringify({ ...preview(), executable: true, release_eligible: true }));
+    const r = parseReportText(
+      JSON.stringify({ ...preview(), executable: true, release_eligible: true }),
+    );
     expect(r.kind).toBe('preview');
     if (r.kind !== 'preview') return;
     expect(r.report.executable).toBe(false);
     expect(r.report.release_eligible).toBe(false);
     expect(r.report.claimedRunnable).toBe(true);
     expect(r.report.changes[0].delta).toBe(-1_000_000);
-    expect(r.report.changes[1]).toMatchObject({ kind: 'companion', delta: 4096, encodingChanged: false, shapeChanged: true });
-    expect(r.report.size).toMatchObject({ base: 10_000_000, predicted: 9_004_096, delta: -995_904 });
-    expect(r.report.compatibility).toEqual([['status', 'metadata_only'], ['weight_identity', 'unverified'], ['matching_metadata.source_format', 'hf']]);
-    expect(r.report.files[0]).toMatchObject({ filename: 'w-0001.hgn', delta: -995_904, baseOverhead: 512 });
+    expect(r.report.changes[1]).toMatchObject({
+      kind: 'companion',
+      delta: 4096,
+      encodingChanged: false,
+      shapeChanged: true,
+    });
+    expect(r.report.size).toMatchObject({
+      base: 10_000_000,
+      predicted: 9_004_096,
+      delta: -995_904,
+    });
+    expect(r.report.compatibility).toEqual([
+      ['status', 'metadata_only'],
+      ['weight_identity', 'unverified'],
+      ['matching_metadata.source_format', 'hf'],
+    ]);
+    expect(r.report.files[0]).toMatchObject({
+      filename: 'w-0001.hgn',
+      delta: -995_904,
+      baseOverhead: 512,
+    });
   });
   it('a change with an absent side has an unknown delta, not zero', () => {
     const p = preview();
@@ -76,7 +170,9 @@ describe('report detection', () => {
   it('gives short errors for invalid JSON, unknown schemas and wrong shapes, without dumping content', () => {
     const bad = parseReportText('{not json');
     expect(bad).toMatchObject({ kind: 'error' });
-    const other = parseReportText(JSON.stringify({ schema: 'halogen-trace-v3', tokens: Array(5).fill({ secret: 'raw' }) }));
+    const other = parseReportText(
+      JSON.stringify({ schema: 'halogen-trace-v3', tokens: Array(5).fill({ secret: 'raw' }) }),
+    );
     expect(other.kind).toBe('error');
     if (other.kind === 'error') {
       expect(other.message).toMatch(/not supported/i);
@@ -84,7 +180,9 @@ describe('report detection', () => {
       expect(other.message.length).toBeLessThan(160);
     }
     expect(parseReportText(JSON.stringify({ ...usage(), layers: 'x' })).kind).toBe('error');
-    expect(parseReportText(JSON.stringify({ ...preview(), resolved_recipe: null })).kind).toBe('error');
+    expect(parseReportText(JSON.stringify({ ...preview(), resolved_recipe: null })).kind).toBe(
+      'error',
+    );
     expect(parseReportText('[]').kind).toBe('error');
   });
   it('keeps non-finite or absent numbers as null, not zero', () => {
@@ -103,7 +201,15 @@ describe('usage derived values', () => {
     expect(usageCoverage({ observed_positions: null, missing_positions: 4 })).toBeNull();
   });
   it('lists top experts by selections with a stated remainder', () => {
-    const experts = Array.from({ length: 12 }, (_, i) => ({ expert: i, selections: i, observed_positions: 12, selection_fraction: i / 12, weight_samples: i, weight_sum: null, weight_mean: null }));
+    const experts = Array.from({ length: 12 }, (_, i) => ({
+      expert: i,
+      selections: i,
+      observed_positions: 12,
+      selection_fraction: i / 12,
+      weight_samples: i,
+      weight_sum: null,
+      weight_mean: null,
+    }));
     const t = topExperts(experts, 5);
     expect(t.shown.map((e) => e.expert)).toEqual([11, 10, 9, 8, 7]);
     expect(t.hidden).toBe(7);
@@ -112,20 +218,35 @@ describe('usage derived values', () => {
 
 describe('bounded reading', () => {
   it('reviews expert order by new slot, without inferring missing expert IDs', () => {
-    const map = {schema: 'brewery.expert-map.v1', source_sha256: 'a'.repeat(64), layers: {'3': [7, 0, 2]}};
+    const map = {
+      schema: 'brewery.expert-map.v1',
+      source_sha256: 'a'.repeat(64),
+      layers: { '3': [7, 0, 2] },
+    };
     const result = parseReportText(JSON.stringify(map));
-    expect(result).toMatchObject({kind: 'expertMap', report: {layers: [{layer: 3, order: [7, 0, 2]}]}});
-    expect(parseReportText(JSON.stringify({...map, layers: {'3': [7, 7]}})).kind).toBe('error');
+    expect(result).toMatchObject({
+      kind: 'expertMap',
+      report: { layers: [{ layer: 3, order: [7, 0, 2] }] },
+    });
+    expect(parseReportText(JSON.stringify({ ...map, layers: { '3': [7, 7] } })).kind).toBe('error');
   });
   it('rejects a file above the cap before reading it', async () => {
     let read = false;
-    const big = { name: 'x.json', size: MAX_FILE_BYTES + 1, text: async () => ((read = true), '{}') };
+    const big = {
+      name: 'x.json',
+      size: MAX_FILE_BYTES + 1,
+      text: async () => ((read = true), '{}'),
+    };
     const r = await readFileBounded(big);
     expect(r.kind).toBe('error');
     expect(read).toBe(false);
   });
   it('reads a small file', async () => {
-    const r = await readFileBounded({ name: 'u.json', size: 10, text: async () => JSON.stringify(usage()) });
+    const r = await readFileBounded({
+      name: 'u.json',
+      size: 10,
+      text: async () => JSON.stringify(usage()),
+    });
     expect(r.kind).toBe('usage');
   });
 });
@@ -139,8 +260,20 @@ describe('speculation report', () => {
     total_with_speculation: 32,
     missing_speculation: 8,
     methods: {
-      head: { rounds: 100, drafted: 300, accepted: 210, acceptance_fraction: 0.7, accepted_per_round: 2.1 },
-      lookup: { rounds: 0, drafted: 0, accepted: 0, acceptance_fraction: null, accepted_per_round: null },
+      head: {
+        rounds: 100,
+        drafted: 300,
+        accepted: 210,
+        acceptance_fraction: 0.7,
+        accepted_per_round: 2.1,
+      },
+      lookup: {
+        rounds: 0,
+        drafted: 0,
+        accepted: 0,
+        acceptance_fraction: null,
+        accepted_per_round: null,
+      },
       grammar: null,
     },
   });
@@ -149,10 +282,22 @@ describe('speculation report', () => {
     expect(r.kind).toBe('speculation');
     if (r.kind !== 'speculation') return;
     expect(r.report.methods.map((m) => m.name)).toEqual(['head', 'lookup', 'grammar']);
-    expect(r.report.methods[0].stats).toMatchObject({ drafted: 300, accepted: 210, acceptance_fraction: 0.7 });
+    expect(r.report.methods[0].stats).toMatchObject({
+      drafted: 300,
+      accepted: 210,
+      acceptance_fraction: 0.7,
+    });
     expect(r.report.methods[1].stats?.acceptance_fraction).toBeNull();
     expect(r.report.methods[2].stats).toBeNull();
-    expect(r.report).toMatchObject({ producerVersion: '0.18.22', model: 'granite-4.0-h-small', requests: 40, withSpeculation: 32, missingSpeculation: 8, hasByDepth: false, checkpointSha256: null });
+    expect(r.report).toMatchObject({
+      producerVersion: '0.18.22',
+      model: 'granite-4.0-h-small',
+      requests: 40,
+      withSpeculation: 32,
+      missingSpeculation: 8,
+      hasByDepth: false,
+      checkpointSha256: null,
+    });
   });
   it('does not compute an acceptance fraction the report did not state', () => {
     const p = spec();

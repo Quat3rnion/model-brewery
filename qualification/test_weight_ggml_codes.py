@@ -61,9 +61,14 @@ class GgmlCodes(unittest.TestCase):
         for prefix in ("007c", "00fc", "017e"):  # +inf, -inf, NaN.
             with self.subTest(prefix=prefix), self.assertRaisesRegex(ValueError, "nonfinite"):
                 read_cell(bytes.fromhex(prefix) + block[2:], "Q4_0", 16)
-        for candidate in (("Q4_K", block, 0), ("Q4_0", block[:-1], 0),
-                          ("Q4_0", block + b"\0", 0), ("Q4_0", block, -1),
-                          ("Q4_0", block, 32), ("Q4_0", block, True)):
+        for candidate in (
+            ("Q4_K", block, 0),
+            ("Q4_0", block[:-1], 0),
+            ("Q4_0", block + b"\0", 0),
+            ("Q4_0", block, -1),
+            ("Q4_0", block, 32),
+            ("Q4_0", block, True),
+        ):
             with self.subTest(candidate=candidate), self.assertRaises(ValueError):
                 ggml_type, data, index = candidate
                 read_cell(data, ggml_type, index)
@@ -75,8 +80,10 @@ class GgmlCodes(unittest.TestCase):
         targets = (0, 0.25, 1, 1.4999, 1.5, -1.5, -8, -8.00001, 7.1, math.nan)
         projected = project_candidates(block, "Q4_0", 0, iter(targets))
         self.assertEqual([p.cell_after.value for p in projected], [1.0, 2.0, -2.0, -8.0])
-        self.assertEqual([p.block[:3] for p in projected],
-                         list(map(bytes.fromhex, ("003cc9", "003cca", "003cc6", "003cc0"))))
+        self.assertEqual(
+            [p.block[:3] for p in projected],
+            list(map(bytes.fromhex, ("003cc9", "003cca", "003cc6", "003cc0"))),
+        )
         self.assertEqual(candidates(bytes(18), "Q4_0", 0), ())
         self.assertEqual(len(candidates(block, "Q4_0", 0)), 15)
         q8 = bytes.fromhex("003c" + "00" * 32)
@@ -91,8 +98,9 @@ class GgmlCodes(unittest.TestCase):
 @unittest.skipUnless(FIXTURES and ORACLE, "set BREWERY_TEST_GGML_CODES_DIR and BREWERY_TEST_GGML_ORACLE")
 class GgmlNativeCodes(unittest.TestCase):
     def native_decode(self, path):
-        run = subprocess.run([str(Path(ORACLE).resolve(strict=True)), path],
-                             check=True, capture_output=True, timeout=10)
+        run = subprocess.run(
+            [str(Path(ORACLE).resolve(strict=True)), path], check=True, capture_output=True, timeout=10
+        )
         offset = 0
         tensors = {}
         while offset < len(run.stdout):
@@ -102,7 +110,7 @@ class GgmlNativeCodes(unittest.TestCase):
             self.assertLessEqual(offset, len(run.stdout))
             name = bytes.fromhex(name).decode()
             self.assertNotIn(name, tensors)
-            tensors[name] = (int(type_id), run.stdout[header_end + 1:offset])
+            tensors[name] = (int(type_id), run.stdout[header_end + 1 : offset])
         return tensors
 
     def fixture(self, kind, type_id):
@@ -121,7 +129,7 @@ class GgmlNativeCodes(unittest.TestCase):
         actual = bytearray(tensor.n_elements * 4)
         for n in range(0, tensor.n_bytes, size):
             at = tensor.data_offset + n
-            block = source[at:at + size]
+            block = source[at : at + size]
             for index in range(BLOCK_CELLS):
                 i = n // size * BLOCK_CELLS + index
                 struct.pack_into("<f", actual, i * 4, read_cell(block, kind, index).value)
@@ -129,12 +137,11 @@ class GgmlNativeCodes(unittest.TestCase):
         return source, tensor.data_offset, decoded
 
     def verify_patch(self, source, original, block_at, block, byte_changes, cell_changes):
-        patched = source[:block_at] + block + source[block_at + len(block):]
+        patched = source[:block_at] + block + source[block_at + len(block) :]
         # Exact changed byte offsets and byte values; includes both scale bytes,
         # other blocks and tensors, padding, and metadata in the comparison.
         self.assertEqual(len(source), len(patched))
-        self.assertEqual({i: b for i, (a, b) in enumerate(zip(source, patched)) if a != b},
-                         byte_changes)
+        self.assertEqual({i: b for i, (a, b) in enumerate(zip(source, patched)) if a != b}, byte_changes)
         with tempfile.TemporaryDirectory(prefix="brewery-ggml-codes-") as scratch:
             path = Path(scratch) / "edited.gguf"
             path.write_bytes(patched)
@@ -145,33 +152,47 @@ class GgmlNativeCodes(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<f", native_values, i * 4)[0], before)
             self.assertNotEqual(before, after)
             struct.pack_into("<f", expected, i * 4, after)
-        self.assertTrue(actual[TENSOR] == (type_id, expected),
-                        "native GGML decoded an unexpected value or changed a neighbor")
-        self.assertTrue({k: v for k, v in actual.items() if k != TENSOR}
-                        == {k: v for k, v in original.items() if k != TENSOR})
+        self.assertTrue(
+            actual[TENSOR] == (type_id, expected),
+            "native GGML decoded an unexpected value or changed a neighbor",
+        )
+        self.assertTrue(
+            {k: v for k, v in actual.items() if k != TENSOR}
+            == {k: v for k, v in original.items() if k != TENSOR}
+        )
 
     def test_real_q4_negative_scale_and_shared_nibble_composition(self):
         kind = "Q4_0"
         source, at, decoded = self.fixture(kind, 2)
         at += 18  # Second block, whose scale is negative.
-        block = source[at:at + 18]
+        block = source[at : at + 18]
         low = edit_cell(block, kind, 0, operation="delta", value=-0.2)
         [high] = project_candidates(low.block, kind, 16, (-0.6, -0.61, -99))
         self.assertEqual(low.cell_before.scale, -0.120361328125)
         self.assertEqual(low.cell_after.value, 0.72216796875)
         self.assertEqual(high.cell_after.value, -0.601806640625)
-        self.verify_patch(source, decoded, at, high.block, {at + 2: 0xD2},
-                          {32: (0.962890625, 0.72216796875),
-                           48: (0.962890625, -0.601806640625)})
+        self.verify_patch(
+            source,
+            decoded,
+            at,
+            high.block,
+            {at + 2: 0xD2},
+            {32: (0.962890625, 0.72216796875), 48: (0.962890625, -0.601806640625)},
+        )
 
     def test_real_q8_signed_endpoint_and_projected_target(self):
         kind = "Q8_0"
         source, at, decoded = self.fixture(kind, 8)
-        block = source[at:at + 34]
+        block = source[at : at + 34]
         first = edit_cell(block, kind, 0, operation="set", value=-0.999)
         [next_edit] = project_candidates(first.block, kind, 8, (0.499, 0.501, 100))
         self.assertEqual(first.cell_after.value, -1.0)
         self.assertEqual(next_edit.cell_after.value, 0.5)
-        self.verify_patch(source, decoded, at, next_edit.block,
-                          {at + 2: 0x80, at + 10: 0x40},
-                          {0: (-0.9921875, -1.0), 8: (0.9921875, 0.5)})
+        self.verify_patch(
+            source,
+            decoded,
+            at,
+            next_edit.block,
+            {at + 2: 0x80, at + 10: 0x40},
+            {0: (-0.9921875, -1.0), 8: (0.9921875, 0.5)},
+        )

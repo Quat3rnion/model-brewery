@@ -28,7 +28,8 @@ export function devRequestAllowed(req: IncomingMessage, port: number): boolean {
   const origin = single(req, 'origin');
   if (origin === null || (origin !== undefined && origin !== `http://${host}`)) return false;
   const site = single(req, 'sec-fetch-site');
-  if (site === null || (site !== undefined && site !== 'same-origin' && site !== 'none')) return false;
+  if (site === null || (site !== undefined && site !== 'same-origin' && site !== 'none'))
+    return false;
   if (req.method === 'POST' && origin === undefined && site !== 'same-origin') {
     const type = single(req, 'content-type')?.split(';')[0].trim().toLowerCase();
     if (type !== 'application/json') return false;
@@ -66,7 +67,10 @@ const bundledPackages: Plugin = {
     if (!output) return;
     const names = new Set<string>();
     for (const id of this.getModuleIds()) {
-      const name = id.split('/node_modules/').pop()!.match(/^(@[^/]+\/)?[^/]+/)?.[0];
+      const name = id
+        .split('/node_modules/')
+        .pop()!
+        .match(/^(@[^/]+\/)?[^/]+/)?.[0];
       if (id.includes('/node_modules/') && name) names.add(name);
       // Helpers that the build tools add to the bundle themselves.
       const helper = id.match(/^\0(vite|rolldown)\//)?.[1];
@@ -80,10 +84,19 @@ const proxy = {
   '/api': {
     target: controller.origin,
     changeOrigin: true, // upstream Host = controller host
-    configure(p: { on(event: 'proxyReq', fn: (proxyReq: { getHeader(k: string): unknown; setHeader(k: string, v: string): void }) => void): void }) {
+    configure(p: {
+      on(
+        event: 'proxyReq',
+        fn: (proxyReq: {
+          getHeader(k: string): unknown;
+          setHeader(k: string, v: string): void;
+        }) => void,
+      ): void;
+    }) {
       p.on('proxyReq', (proxyReq) => {
         // The request passed devRequestAllowed, so a present Origin is the dev origin.
-        if (proxyReq.getHeader('origin') !== undefined) proxyReq.setHeader('origin', controller.origin);
+        if (proxyReq.getHeader('origin') !== undefined)
+          proxyReq.setHeader('origin', controller.origin);
       });
     },
   },
@@ -103,7 +116,7 @@ export default defineConfig({
       provider: 'v8',
       include: ['src/**/*.{ts,svelte}'],
       exclude: ['src/**/*.test.ts', 'src/**/*.d.ts', 'src/lib/contract.gen.ts'],
-      reporter: ['text-summary', 'json-summary'],
+      reporter: ['text-summary', 'json-summary', 'cobertura'],
       reportsDirectory: '../target/coverage/web',
     },
   },

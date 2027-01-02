@@ -1,4 +1,5 @@
 """CPU-only integration test with real Rust workers and a synthetic native CLI."""
+
 import hashlib
 import json
 import os
@@ -66,31 +67,54 @@ class DistributedTest(unittest.TestCase):
         hosts = {}
         for name in ("a", "b"):
             cfg = self.root / f"{name}.json"
-            cfg.write_text(json.dumps({
-                "root": str(self.root / name),
-                "source_roots": [str(self.source)],
-                "engine": str(engine), "disk_reserve_bytes": 0,
-                "engine_env": {"BREWERY_STAGE2_NATIVE": str(native), "FIXTURE_DELAY": "1.5"},
-            }))
-            hosts[name] = {"local": True, "worker": str(binaries / "brewery-worker"),
-                           "config": str(cfg)}
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "root": str(self.root / name),
+                        "source_roots": [str(self.source)],
+                        "engine": str(engine),
+                        "disk_reserve_bytes": 0,
+                        "engine_env": {"BREWERY_STAGE2_NATIVE": str(native), "FIXTURE_DELAY": "1.5"},
+                    }
+                )
+            )
+            hosts[name] = {"local": True, "worker": str(binaries / "brewery-worker"), "config": str(cfg)}
         dispatch = self.root / "dispatch.json"
         dispatch.write_text(json.dumps({"hosts": hosts}))
         digest = hashlib.sha256(native.read_bytes()).hexdigest()
         self.config = self.root / "workflow.json"
-        self.config.write_text(json.dumps({
-            "dispatcher": str(binaries / "brewery-dispatch"), "dispatch_config": str(dispatch),
-            "source": {"host": "a", "path": str(self.source)}, "coordinator": "a",
-            "workers": {k: {"native_sha256": digest, "backend": ["cpu", "cpu", "cpu"]}
-                        for k in hosts},
-            "encoding": {"profile": "v2"},
-        }))
+        self.config.write_text(
+            json.dumps(
+                {
+                    "dispatcher": str(binaries / "brewery-dispatch"),
+                    "dispatch_config": str(dispatch),
+                    "source": {"host": "a", "path": str(self.source)},
+                    "coordinator": "a",
+                    "workers": {
+                        k: {"native_sha256": digest, "backend": ["cpu", "cpu", "cpu"]} for k in hosts
+                    },
+                    "encoding": {"profile": "v2"},
+                }
+            )
+        )
 
     def execute(self, seconds):
         return subprocess.run(
-            ["/usr/bin/python3", SCRIPT, "run", "--config", self.config, "--run-dir",
-             self.root / "run", "--timeout", str(seconds), "--reserved-workers"],
-            capture_output=True, text=True, timeout=30,
+            [
+                "/usr/bin/python3",
+                SCRIPT,
+                "run",
+                "--config",
+                self.config,
+                "--run-dir",
+                self.root / "run",
+                "--timeout",
+                str(seconds),
+                "--reserved-workers",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
         )
 
     def interrupt_during_encode(self):
@@ -146,34 +170,59 @@ class DistributedTest(unittest.TestCase):
         for profile in ("v2", "ht43"):
             with self.subTest(profile=profile):
                 fixture = self.root / profile
-                subprocess.run([harness, "fixture", "--root", fixture, "--profile", profile],
-                               check=True, capture_output=True, timeout=20)
+                subprocess.run(
+                    [harness, "fixture", "--root", fixture, "--profile", profile],
+                    check=True,
+                    capture_output=True,
+                    timeout=20,
+                )
                 binaries = Path(os.environ["BREWERY_TEST_BIN"]).resolve()
                 hosts = {}
                 for name in ("a", "b"):
                     cfg = self.root / f"{profile}-{name}.json"
-                    cfg.write_text(json.dumps({
-                        "root": str(self.root / f"{profile}-{name}"),
-                        "source_roots": [str(fixture / "source")],
-                        "engine": str(SCRIPT.resolve()), "disk_reserve_bytes": 0,
-                        "engine_env": {"BREWERY_STAGE2_NATIVE": str(harness)},
-                    }))
-                    hosts[name] = {"local": True, "worker": str(binaries / "brewery-worker"),
-                                   "config": str(cfg)}
+                    cfg.write_text(
+                        json.dumps(
+                            {
+                                "root": str(self.root / f"{profile}-{name}"),
+                                "source_roots": [str(fixture / "source")],
+                                "engine": str(SCRIPT.resolve()),
+                                "disk_reserve_bytes": 0,
+                                "engine_env": {"BREWERY_STAGE2_NATIVE": str(harness)},
+                            }
+                        )
+                    )
+                    hosts[name] = {
+                        "local": True,
+                        "worker": str(binaries / "brewery-worker"),
+                        "config": str(cfg),
+                    }
                 dispatch = self.root / f"{profile}-dispatch.json"
                 dispatch.write_text(json.dumps({"hosts": hosts}))
                 config = json.loads(self.config.read_text())
-                config.update(dispatch_config=str(dispatch),
-                              source={"host": "a", "path": str(fixture / "source")},
-                              workers={k: {"backend": ["cpu"] * 3, "native_sha256": native_sha256}
-                                       for k in hosts},
-                              encoding={"profile": profile, "seed": 7, "ht-beam": 8})
+                config.update(
+                    dispatch_config=str(dispatch),
+                    source={"host": "a", "path": str(fixture / "source")},
+                    workers={k: {"backend": ["cpu"] * 3, "native_sha256": native_sha256} for k in hosts},
+                    encoding={"profile": profile, "seed": 7, "ht-beam": 8},
+                )
                 config_path = self.root / f"{profile}-workflow.json"
                 config_path.write_text(json.dumps(config))
                 output = subprocess.run(
-                    ["/usr/bin/python3", SCRIPT, "run", "--config", config_path,
-                     "--run-dir", self.root / f"{profile}-run", "--timeout", "20", "--reserved-workers"],
-                    check=True, capture_output=True, timeout=25,
+                    [
+                        "/usr/bin/python3",
+                        SCRIPT,
+                        "run",
+                        "--config",
+                        config_path,
+                        "--run-dir",
+                        self.root / f"{profile}-run",
+                        "--timeout",
+                        "20",
+                        "--reserved-workers",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=25,
                 )
                 report = json.loads(output.stdout)
                 self.assertFalse(report["release_qualified"])

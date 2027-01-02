@@ -41,7 +41,8 @@ def _load_h5py():
     except ImportError as exc:
         raise ImportError(
             "inspect_hdf5 requires h5py; install it (with numpy) into a private "
-            "venv such as /arboretum/h5inspect-venv and run from there") from exc
+            "venv such as /arboretum/h5inspect-venv and run from there"
+        ) from exc
     return h5py
 
 
@@ -50,39 +51,42 @@ def _decode_name(raw):
         name = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError("HDF5 link name is not valid UTF-8") from None
-    need(0 < len(name.encode("utf-8")) <= MAX_NAME_BYTES,
-         "HDF5 link name exceeds the 4096 byte budget")
+    need(0 < len(name.encode("utf-8")) <= MAX_NAME_BYTES, "HDF5 link name exceeds the 4096 byte budget")
     return name
 
 
 def _builtin_filters(h5py):
-    return frozenset((h5py.h5z.FILTER_DEFLATE, h5py.h5z.FILTER_SHUFFLE,
-                      h5py.h5z.FILTER_FLETCHER32, h5py.h5z.FILTER_SZIP,
-                      h5py.h5z.FILTER_SCALEOFFSET))
+    return frozenset(
+        (
+            h5py.h5z.FILTER_DEFLATE,
+            h5py.h5z.FILTER_SHUFFLE,
+            h5py.h5z.FILTER_FLETCHER32,
+            h5py.h5z.FILTER_SZIP,
+            h5py.h5z.FILTER_SCALEOFFSET,
+        )
+    )
 
 
 def _dataset_row(ds, name, h5py, tensor, start, count):
     dcpl = ds.id.get_create_plist()
     try:
-        need(dcpl.get_external_count() == 0,
-             f"{name}: external storage is not allowed")
+        need(dcpl.get_external_count() == 0, f"{name}: external storage is not allowed")
         layout = dcpl.get_layout()
         need(layout != h5py.h5d.VIRTUAL, f"{name}: virtual datasets are not allowed")
-        need(layout in (h5py.h5d.COMPACT, h5py.h5d.CONTIGUOUS, h5py.h5d.CHUNKED),
-             f"{name}: unsupported storage layout ({layout})")
+        need(
+            layout in (h5py.h5d.COMPACT, h5py.h5d.CONTIGUOUS, h5py.h5d.CHUNKED),
+            f"{name}: unsupported storage layout ({layout})",
+        )
         builtin = _builtin_filters(h5py)
         for index in range(dcpl.get_nfilters()):
             filter_id = dcpl.get_filter(index)[0]
-            need(filter_id in builtin,
-                 f"{name}: filter {filter_id} is not a builtin HDF5 filter")
-        need(dcpl.all_filters_avail(),
-             f"{name}: compression filter plugin is not available")
+            need(filter_id in builtin, f"{name}: filter {filter_id} is not a builtin HDF5 filter")
+        need(dcpl.all_filters_avail(), f"{name}: compression filter plugin is not available")
     finally:
         dcpl.close()
     dtype = ds.dtype
     shape = [int(dim) for dim in ds.shape]
-    row = {"name": name, "dtype": str(dtype), "shape": shape,
-           "bytes": math.prod(shape) * dtype.itemsize}
+    row = {"name": name, "dtype": str(dtype), "shape": shape, "bytes": math.prod(shape) * dtype.itemsize}
     if tensor is not None and name == tensor:
         row["values"] = _slice(ds, start, count)
     return row
@@ -98,8 +102,10 @@ def _inventory(f, h5py, tensor, start, count):
         names = []
         group.id.links.iterate(names.append)
         for raw in names:
-            need(group.id.links.get_info(raw).type == h5py.h5l.TYPE_HARD,
-                 f"{prefix}{_decode_name(raw)}: only hard links are allowed")
+            need(
+                group.id.links.get_info(raw).type == h5py.h5l.TYPE_HARD,
+                f"{prefix}{_decode_name(raw)}: only hard links are allowed",
+            )
             leaf = _decode_name(raw)
             name = prefix + leaf
             obj = group[leaf]
@@ -154,8 +160,10 @@ def _boxes(shape, start, count):
 def _slice(ds, start, count):
     shape = ds.shape
     total = math.prod(shape) if shape else 1
-    need(type(start) is int and type(count) is int and start >= 0 and count >= 0,
-         "slice bounds must be non-negative integers")
+    need(
+        type(start) is int and type(count) is int and start >= 0 and count >= 0,
+        "slice bounds must be non-negative integers",
+    )
     need(start + count <= total, "slice exceeds tensor")
     if count == 0:
         return []
@@ -191,15 +199,16 @@ def _keras_source(path, h5py):
     os.close(fd)
     try:
         with zipfile.ZipFile(path) as archive:
-            members = [info for info in archive.infolist()
-                       if info.filename.lower().endswith((".h5", ".hdf5"))]
-            need(len(members) == 1,
-                 "keras archive must contain exactly one HDF5 member")
+            members = [
+                info for info in archive.infolist() if info.filename.lower().endswith((".h5", ".hdf5"))
+            ]
+            need(len(members) == 1, "keras archive must contain exactly one HDF5 member")
             size = members[0].file_size
-            need(0 <= size <= MAX_KERAS_MEMBER_BYTES,
-                 "keras HDF5 member exceeds the extraction cap")
-            need(shutil.disk_usage(temp).free >= size + DISK_RESERVE_BYTES,
-                 "not enough disk space for keras extraction")
+            need(0 <= size <= MAX_KERAS_MEMBER_BYTES, "keras HDF5 member exceeds the extraction cap")
+            need(
+                shutil.disk_usage(temp).free >= size + DISK_RESERVE_BYTES,
+                "not enough disk space for keras extraction",
+            )
             with archive.open(members[0]) as source, open(temp, "wb") as target:
                 _copy_bounded(source, target, MAX_KERAS_MEMBER_BYTES)
         return h5py.File(temp, "r"), temp
@@ -212,13 +221,11 @@ def inspect_weights(path, *, tensor=None, start=0, count=0):
     """Inventory .h5/.hdf5/.keras weights; optionally attach one tensor's slice."""
     h5py = _load_h5py()
     path = Path(path)
-    need(path.suffix.lower() in SUFFIXES,
-         "expected .h5, .hdf5 or .keras weights")
+    need(path.suffix.lower() in SUFFIXES, "expected .h5, .hdf5 or .keras weights")
     meta = path.lstat()
     need(not stat.S_ISLNK(meta.st_mode), "expected a regular file, not a symlink")
     need(stat.S_ISREG(meta.st_mode), "expected a regular weight file")
-    need(tensor is None or isinstance(tensor, str),
-         "tensor must be a string or None")
+    need(tensor is None or isinstance(tensor, str), "tensor must be a string or None")
     source, temp = _keras_source(path, h5py)
     try:
         with source:

@@ -7,7 +7,9 @@ const now = Date.UTC(2026, 0, 1, 12, 0, 0);
 
 async function checkA11y(page) {
   const { violations } = await new AxeBuilder({ page }).include('main').withTags(wcagAA).analyze();
-  expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map((n) => n.target) }))).toEqual([]);
+  expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map((n) => n.target) }))).toEqual(
+    [],
+  );
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 }
 
@@ -29,7 +31,12 @@ function makePausedFlow() {
         config: { source: { model_id: 'source-a' }, format: 'gguf', options: { preset: 'Q8_0' } },
         status: 'succeeded',
         child_ref: { conversion_id: 'conv-stock-1' },
-        outputs: { artifact_model_id: 'model-stock-1', format: 'gguf', quality_status: 'passed', sha256: sha },
+        outputs: {
+          artifact_model_id: 'model-stock-1',
+          format: 'gguf',
+          quality_status: 'passed',
+          sha256: sha,
+        },
         started_at_ms: now,
         finished_at_ms: now + 20_000,
       },
@@ -48,7 +55,10 @@ function makePausedFlow() {
         step_id: 'rotation_search',
         kind: 'rotation_search',
         depends_on: ['create_scratch'],
-        config: { source: { from_step: 'create_scratch', output: 'scratch_id' }, set: 'refusal-screen' },
+        config: {
+          source: { from_step: 'create_scratch', output: 'scratch_id' },
+          set: 'refusal-screen',
+        },
         status: 'succeeded',
         child_ref: { rotation_search_id: 'rs-1' },
         outputs: { final_revision_id: 'rev-final-1', accepted_rounds: 2, sha256: sha },
@@ -59,10 +69,19 @@ function makePausedFlow() {
         step_id: 'ablit_convert',
         kind: 'convert',
         depends_on: ['rotation_search'],
-        config: { source: { from_step: 'rotation_search', output: 'final_revision_id' }, format: 'gguf', options: { preset: 'Q8_0' } },
+        config: {
+          source: { from_step: 'rotation_search', output: 'final_revision_id' },
+          format: 'gguf',
+          options: { preset: 'Q8_0' },
+        },
         status: 'succeeded',
         child_ref: { conversion_id: 'conv-ablit-1' },
-        outputs: { private_gguf: 'rev-final-1', format: 'gguf', quality_status: 'not_checked', sha256: sha },
+        outputs: {
+          private_gguf: 'rev-final-1',
+          format: 'gguf',
+          quality_status: 'not_checked',
+          sha256: sha,
+        },
         started_at_ms: now + 40_000,
         finished_at_ms: now + 60_000,
       },
@@ -72,21 +91,30 @@ function makePausedFlow() {
         depends_on: ['stock_convert', 'ablit_convert'],
         config: { skippable_when_preauthorized: false },
         status: 'waiting_approval',
-        outputs: { preauth_blocked_reason: "upstream convert 'ablit_convert' quality_status is 'not_checked', not 'passed'" },
+        outputs: {
+          preauth_blocked_reason:
+            "upstream convert 'ablit_convert' quality_status is 'not_checked', not 'passed'",
+        },
         started_at_ms: now + 60_000,
       },
       {
         step_id: 'upload_stock',
         kind: 'publish_hf',
         depends_on: ['approval_gate'],
-        config: { source: { from_step: 'stock_convert', output: 'artifact_model_id' }, repo_id: 'org/model-q8' },
+        config: {
+          source: { from_step: 'stock_convert', output: 'artifact_model_id' },
+          repo_id: 'org/model-q8',
+        },
         status: 'pending',
       },
       {
         step_id: 'upload_ablit',
         kind: 'publish_hf',
         depends_on: ['approval_gate'],
-        config: { source: { from_step: 'ablit_convert', output: 'private_gguf' }, repo_id: 'org/model-ablit-q8' },
+        config: {
+          source: { from_step: 'ablit_convert', output: 'private_gguf' },
+          repo_id: 'org/model-ablit-q8',
+        },
         status: 'pending',
       },
     ],
@@ -115,7 +143,10 @@ function makePausedFlow() {
   };
 }
 
-test('template launches branching DAG, pauses at approval gate, approves, and shows live upload MB/s progress', async ({ page, controller }) => {
+test('template launches branching DAG, pauses at approval gate, approves, and shows live upload MB/s progress', async ({
+  page,
+  controller,
+}) => {
   controller.respond('GET', '/api/settings/hf-token', {
     json: { configured: true, updated_at_ms: now, hint: 'hf_f...9z' },
   });
@@ -129,7 +160,7 @@ test('template launches branching DAG, pauses at approval gate, approves, and sh
   controller.respond('GET', '/api/flows', () => ({
     json: { flows: activeFlow ? [activeFlow] : [], next_cursor: null },
   }));
-  controller.respond('POST', '/api/flows', (req) => {
+  controller.respond('POST', '/api/flows', () => {
     activeFlow = makePausedFlow();
     return { status: 201, json: activeFlow };
   });
@@ -167,33 +198,34 @@ test('template launches branching DAG, pauses at approval gate, approves, and sh
     }
     if (activeFlow.status === 'running') {
       uploadSample += 1;
-      const detail = uploadSample === 1
-        ? {
-            phase: 'hf_publish_upload',
-            unit: 'bytes',
-            completed: 100_000_000,
-            total: 1_000_000_000,
-            current_file: 'model-00001.gguf',
-            files_completed: 1,
-            files_total: 3,
-            input_index: null,
-            input_count: null,
-            updated_at_ms: now + 61_000,
-            estimated: false,
-          }
-        : {
-            phase: 'hf_publish_upload',
-            unit: 'bytes',
-            completed: 192_000_000,
-            total: 1_000_000_000,
-            current_file: 'model-00001.gguf',
-            files_completed: 1,
-            files_total: 3,
-            input_index: null,
-            input_count: null,
-            updated_at_ms: now + 62_000,
-            estimated: false,
-          };
+      const detail =
+        uploadSample === 1
+          ? {
+              phase: 'hf_publish_upload',
+              unit: 'bytes',
+              completed: 100_000_000,
+              total: 1_000_000_000,
+              current_file: 'model-00001.gguf',
+              files_completed: 1,
+              files_total: 3,
+              input_index: null,
+              input_count: null,
+              updated_at_ms: now + 61_000,
+              estimated: false,
+            }
+          : {
+              phase: 'hf_publish_upload',
+              unit: 'bytes',
+              completed: 192_000_000,
+              total: 1_000_000_000,
+              current_file: 'model-00001.gguf',
+              files_completed: 1,
+              files_total: 3,
+              input_index: null,
+              input_count: null,
+              updated_at_ms: now + 62_000,
+              estimated: false,
+            };
       return {
         json: {
           ...activeFlow,
@@ -220,9 +252,20 @@ test('template launches branching DAG, pauses at approval gate, approves, and sh
       status: 'running',
       steps: activeFlow.steps.map((s) =>
         s.step_id === 'approval_gate'
-          ? { ...s, status: 'succeeded', approved_by: 'operator', approved_at_ms: now + 61_000, override_reason: 'Checked manually.' }
+          ? {
+              ...s,
+              status: 'succeeded',
+              approved_by: 'operator',
+              approved_at_ms: now + 61_000,
+              override_reason: 'Checked manually.',
+            }
           : s.step_id === 'upload_stock'
-            ? { ...s, status: 'running', child_ref: { job_id: 'job-pub-1' }, started_at_ms: now + 61_000 }
+            ? {
+                ...s,
+                status: 'running',
+                child_ref: { job_id: 'job-pub-1' },
+                started_at_ms: now + 61_000,
+              }
             : s,
       ),
     };
@@ -272,12 +315,21 @@ test('template launches branching DAG, pauses at approval gate, approves, and sh
   await page.getByLabel(/Override reason/).fill('Checked manually.');
   await expect(approveButton).toBeEnabled();
   await approveButton.click();
-  await expect.poll(() => controller.requests('POST', '/api/flows/flow-fixture-1/steps/approval_gate/approve').length).toBe(1);
-  expect(controller.requests('POST', '/api/flows/flow-fixture-1/steps/approval_gate/approve')[0].body).toEqual({
+  await expect
+    .poll(
+      () =>
+        controller.requests('POST', '/api/flows/flow-fixture-1/steps/approval_gate/approve').length,
+    )
+    .toBe(1);
+  expect(
+    controller.requests('POST', '/api/flows/flow-fixture-1/steps/approval_gate/approve')[0].body,
+  ).toEqual({
     override_reason: 'Checked manually.',
   });
   // Returning a bare Flow triggers an immediate detail refresh to pull live child_state.
-  await expect.poll(() => controller.requests('GET', '/api/flows/flow-fixture-1').length).toBeGreaterThan(detailReadsBeforeApprove);
+  await expect
+    .poll(() => controller.requests('GET', '/api/flows/flow-fixture-1').length)
+    .toBeGreaterThan(detailReadsBeforeApprove);
 
   await expect(page.getByRole('progressbar', { name: /Upload Stock/ })).toBeVisible();
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
@@ -296,7 +348,12 @@ test('template launches branching DAG, pauses at approval gate, approves, and sh
             ...s,
             status: 'succeeded',
             finished_at_ms: now + 66_000,
-            outputs: { repo_id: 'org/model-q8', commit: commitHash, source_sha256: sha, sha256: sha },
+            outputs: {
+              repo_id: 'org/model-q8',
+              commit: commitHash,
+              source_sha256: sha,
+              sha256: sha,
+            },
           }
         : s.step_id === 'upload_ablit'
           ? { ...s, status: 'succeeded', finished_at_ms: now + 66_000 }
@@ -305,10 +362,15 @@ test('template launches branching DAG, pauses at approval gate, approves, and sh
   };
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await expect(page.getByRole('progressbar', { name: /Upload Stock/ })).toHaveCount(0);
-  await expect(page.getByText(`commit ${commitHash.slice(0, 12)}…`, { exact: false })).toBeVisible();
+  await expect(
+    page.getByText(`commit ${commitHash.slice(0, 12)}…`, { exact: false }),
+  ).toBeVisible();
 });
 
-test('missing encrypted HF publishing token blocks launching a publishing flow', async ({ page, controller }) => {
+test('missing encrypted HF publishing token blocks launching a publishing flow', async ({
+  page,
+  controller,
+}) => {
   await controller.open(page, 'flows');
   await page.getByLabel('Source model').selectOption('source-a');
   await page.getByLabel('Evaluation set').fill('refusal-screen');
@@ -318,7 +380,10 @@ test('missing encrypted HF publishing token blocks launching a publishing flow',
   await expect(page.getByText(/publishing token in Settings/i)).toBeVisible();
 });
 
-test('Settings manages encrypted HF publishing token without rendering plaintext', async ({ page, controller }) => {
+test('Settings manages encrypted HF publishing token without rendering plaintext', async ({
+  page,
+  controller,
+}) => {
   const secret = ['hf', 'syntheticVaultSecret1234'].join('_');
   await controller.open(page, 'settings');
   const section = page.getByRole('region', { name: 'Encrypted Hugging Face publishing token' });
@@ -337,7 +402,10 @@ test('Settings manages encrypted HF publishing token without rendering plaintext
   expect(controller.requests('DELETE', '/api/settings/hf-token')).toHaveLength(1);
 });
 
-test('Flow Builder supports Heretic, Norm-Preserving Biprojected, and Contrastive LoRA / DPO with step-card outputs', async ({ page, controller }) => {
+test('Flow Builder supports Heretic, Norm-Preserving Biprojected, and Contrastive LoRA / DPO with step-card outputs', async ({
+  page,
+  controller,
+}) => {
   controller.respond('GET', '/api/settings/hf-token', {
     json: { configured: true, updated_at_ms: now, hint: 'hf_f...9z' },
   });
@@ -345,7 +413,18 @@ test('Flow Builder supports Heretic, Norm-Preserving Biprojected, and Contrastiv
     json: { sets: [{ name: 'refusal-fit', kind: 'contrast', rows: 64 }], generation_sets: [] },
   });
   controller.respond('GET', '/api/directions', {
-    json: { directions: [{ id: 'dir-v2-1', version: 2, origin: 'fitted', model_id: 'source-a', model_sha256: sha, created_at_ms: now }] },
+    json: {
+      directions: [
+        {
+          id: 'dir-v2-1',
+          version: 2,
+          origin: 'fitted',
+          model_id: 'source-a',
+          model_sha256: sha,
+          created_at_ms: now,
+        },
+      ],
+    },
   });
 
   const multiMethodFlow = {
@@ -371,7 +450,13 @@ test('Flow Builder supports Heretic, Norm-Preserving Biprojected, and Contrastiv
         step_id: 'heretic',
         kind: 'heretic',
         depends_on: ['create_scratch'],
-        config: { source: { from_step: 'create_scratch', output: 'scratch_id' }, profile: 'noslop-dolly', trials: 2, trial_index: 0, seed: 7 },
+        config: {
+          source: { from_step: 'create_scratch', output: 'scratch_id' },
+          profile: 'noslop-dolly',
+          trials: 2,
+          trial_index: 0,
+          seed: 7,
+        },
         status: 'succeeded',
         child_ref: { job_id: 'job-heretic-1' },
         outputs: { scratch_id: 'scr-heretic-1', sha256: sha, job_id: 'job-heretic-1' },
@@ -380,19 +465,41 @@ test('Flow Builder supports Heretic, Norm-Preserving Biprojected, and Contrastiv
         step_id: 'biprojected_abliterate',
         kind: 'biprojected_abliterate',
         depends_on: ['create_scratch'],
-        config: { source: { from_step: 'create_scratch', output: 'scratch_id' }, evaluation_set: 'refusal-fit', variant: 'norm_preserving', first_layer: 8, last_layer: 24 },
+        config: {
+          source: { from_step: 'create_scratch', output: 'scratch_id' },
+          evaluation_set: 'refusal-fit',
+          variant: 'norm_preserving',
+          first_layer: 8,
+          last_layer: 24,
+        },
         status: 'succeeded',
         child_ref: { direction_job_id: 'job-dir-1' },
-        outputs: { scratch_id: 'scr-bip-1', sha256: sha, selected_layer: 14, variant: 'norm_preserving' },
+        outputs: {
+          scratch_id: 'scr-bip-1',
+          sha256: sha,
+          selected_layer: 14,
+          variant: 'norm_preserving',
+        },
       },
       {
         step_id: 'contrastive_lora',
         kind: 'contrastive_lora',
         depends_on: ['create_scratch'],
-        config: { source: { from_step: 'create_scratch', output: 'scratch_id' }, set: 'refusal-fit', rank: 16, steps: 80 },
+        config: {
+          source: { from_step: 'create_scratch', output: 'scratch_id' },
+          set: 'refusal-fit',
+          rank: 16,
+          steps: 80,
+        },
         status: 'succeeded',
         child_ref: { job_id: 'job-clora-1' },
-        outputs: { scratch_id: 'scr-clora-1', sha256: sha, final_loss: 0.321, mean_kl: 0.045, job_id: 'job-clora-1' },
+        outputs: {
+          scratch_id: 'scr-clora-1',
+          sha256: sha,
+          final_loss: 0.321,
+          mean_kl: 0.045,
+          job_id: 'job-clora-1',
+        },
       },
     ],
   };
@@ -428,8 +535,12 @@ test('Flow Builder supports Heretic, Norm-Preserving Biprojected, and Contrastiv
 
   // Verify FlowRun renders all 3 new step kinds cleanly and passes WCAG 2.2 AA
   await expect(page.getByRole('heading', { name: 'Heretic', exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Norm-Preserving Biprojected', exact: true })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Contrastive LoRA / DPO', exact: true })).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Norm-Preserving Biprojected', exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole('heading', { name: 'Contrastive LoRA / DPO', exact: true }),
+  ).toBeVisible();
   await expect(page.getByText(/variant norm_preserving · layer 14/)).toBeVisible();
   await expect(page.getByText(/loss 0\.3210 · KL 0\.0450/)).toBeVisible();
   await checkA11y(page);

@@ -26,8 +26,7 @@ def digest(path):
 
 def tree_pin(path):
     description = "".join(
-        f"{item.name}\0{item.stat().st_size}\0{digest(item)}\n"
-        for item in sorted(path.iterdir())
+        f"{item.name}\0{item.stat().st_size}\0{digest(item)}\n" for item in sorted(path.iterdir())
     )
     return hashlib.sha256(description.encode()).hexdigest()
 
@@ -53,14 +52,31 @@ class IndexedRunnerTest(unittest.TestCase):
 
     def invoke(self, pin, profile="indexed-fixture"):
         request = self.work / "request.json"
-        request.write_text(json.dumps({
-            "kind": "heretic", "base_sha256": pin, "base_hf_commit": None, "manifest": None,
-            "invocation": {"profile": profile, "seed": 0, "trial_index": 0, "trials": 1},
-        }))
+        request.write_text(
+            json.dumps(
+                {
+                    "kind": "heretic",
+                    "base_sha256": pin,
+                    "base_hf_commit": None,
+                    "manifest": None,
+                    "invocation": {"profile": profile, "seed": 0, "trial_index": 0, "trials": 1},
+                }
+            )
+        )
         return subprocess.run(
-            [self.runtime / "venv/bin/python", "-IB", RUNNER, "cpu-smoke",
-             self.runtime, self.output, self.source, request],
-            capture_output=True, text=True, timeout=300,
+            [
+                self.runtime / "venv/bin/python",
+                "-IB",
+                RUNNER,
+                "cpu-smoke",
+                self.runtime,
+                self.output,
+                self.source,
+                request,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
         )
 
     def test_wrong_tree_pin_fails_before_execution(self):
@@ -73,7 +89,8 @@ class IndexedRunnerTest(unittest.TestCase):
             index["weight_map"][name] = shard
         (self.source / INDEX).write_text(json.dumps(index))
         actual = subprocess.check_output(
-            [self.runtime / "venv/bin/python", "-IB", RUNNER, "tree-pin", self.source], text=True,
+            [self.runtime / "venv/bin/python", "-IB", RUNNER, "tree-pin", self.source],
+            text=True,
         ).strip()
         self.assertEqual(actual, tree_pin(self.source))
         process = self.invoke("0" * 64)
@@ -109,20 +126,42 @@ class IndexedRunnerTest(unittest.TestCase):
         torch.manual_seed(42)
         config = Qwen4MoeConfig(
             text_config=dict(
-                vocab_size=64, hidden_size=32, num_hidden_layers=2, num_attention_heads=2,
-                num_key_value_heads=1, head_dim=16, max_position_embeddings=64,
-                linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8,
-                linear_value_head_dim=8, moe_intermediate_size=16,
-                shared_expert_intermediate_size=16, num_experts_per_tok=2, num_experts=4,
-                layer_types=["linear_attention", "indexed_attention"], hc_count=2,
-                hc_lowrank=8, indexer_n_heads=2, indexer_head_dim=16, indexer_budget=8,
-                indexer_compress_ratio=2, ple_layer_ids=[1], eos_token_id=1,
-                ngram_vocab_size_base=32, heads_per_ngram=2, split_ngram_parts=1,
+                vocab_size=64,
+                hidden_size=32,
+                num_hidden_layers=2,
+                num_attention_heads=2,
+                num_key_value_heads=1,
+                head_dim=16,
+                max_position_embeddings=64,
+                linear_num_key_heads=2,
+                linear_num_value_heads=2,
+                linear_key_head_dim=8,
+                linear_value_head_dim=8,
+                moe_intermediate_size=16,
+                shared_expert_intermediate_size=16,
+                num_experts_per_tok=2,
+                num_experts=4,
+                layer_types=["linear_attention", "indexed_attention"],
+                hc_count=2,
+                hc_lowrank=8,
+                indexer_n_heads=2,
+                indexer_head_dim=16,
+                indexer_budget=8,
+                indexer_compress_ratio=2,
+                ple_layer_ids=[1],
+                eos_token_id=1,
+                ngram_vocab_size_base=32,
+                heads_per_ngram=2,
+                split_ngram_parts=1,
                 make_ngram_vocab_size_divisible_by=4,
             ),
             vision_config=dict(
-                depth=1, hidden_size=32, intermediate_size=64, num_heads=2,
-                out_hidden_size=32, num_position_embeddings=16,
+                depth=1,
+                hidden_size=32,
+                intermediate_size=64,
+                num_heads=2,
+                out_hidden_size=32,
+                num_position_embeddings=16,
             ),
         )
         model = Qwen4MoeForConditionalGeneration(config).bfloat16()
@@ -133,16 +172,21 @@ class IndexedRunnerTest(unittest.TestCase):
         weight_map = {}
         for number in [1, 2]:
             shard = f"model-{number:05d}-of-00002.safetensors"
-            weights = dict(list(source.items())[number - 1::2])
+            weights = dict(list(source.items())[number - 1 :: 2])
             save_file(weights, self.source / shard, metadata={"format": "pt"})
             weight_map.update(dict.fromkeys(weights, shard))
         total = sum(t.numel() * t.element_size() for t in source.values())
-        (self.source / INDEX).write_text(json.dumps({"metadata": {"total_size": total}, "weight_map": weight_map}))
+        (self.source / INDEX).write_text(
+            json.dumps({"metadata": {"total_size": total}, "weight_map": weight_map})
+        )
         vocabulary = {"<pad>": 0, "<eos>": 1, "<unk>": 2, "red": 3, "blue": 4, "green": 5}
         backend = Tokenizer(models.WordLevel(vocabulary, unk_token="<unk>"))
         backend.pre_tokenizer = pre_tokenizers.Whitespace()
         tokenizer = PreTrainedTokenizerFast(
-            tokenizer_object=backend, unk_token="<unk>", eos_token="<eos>", pad_token="<pad>",
+            tokenizer_object=backend,
+            unk_token="<unk>",
+            eos_token="<eos>",
+            pad_token="<pad>",
         )
         tokenizer.chat_template = "{% for message in messages %}{{ message['content'] }} {% endfor %}"
         tokenizer.save_pretrained(self.source)
@@ -151,16 +195,28 @@ class IndexedRunnerTest(unittest.TestCase):
         self.profile = f"indexed-{self.work.name}"
         profile = self.runtime / f"configs/{self.profile}.toml"
         self.addCleanup(profile.unlink, missing_ok=True)
-        profile.write_text(tomli_w.dumps({
-            "batch_size": 1, "system_prompt": "", "max_response_length": 2,
-            "modifiers": [{"plugin": "heretic.modifiers.abliteration.Abliteration"}],
-            "scorers": [{"plugin": "heretic.scorers.kl_divergence.KLDivergence", "optimization": "minimize"}],
-            "modifier": {"Abliteration": {
-                "row_normalization": "none", "orthogonalize_direction": False,
-                "good_prompts": self.pinned_prompts("red red"), "bad_prompts": self.pinned_prompts("blue blue"),
-            }},
-            "scorer": {"KLDivergence": {"prompts": self.pinned_prompts("green red")}},
-        }))
+        profile.write_text(
+            tomli_w.dumps(
+                {
+                    "batch_size": 1,
+                    "system_prompt": "",
+                    "max_response_length": 2,
+                    "modifiers": [{"plugin": "heretic.modifiers.abliteration.Abliteration"}],
+                    "scorers": [
+                        {"plugin": "heretic.scorers.kl_divergence.KLDivergence", "optimization": "minimize"}
+                    ],
+                    "modifier": {
+                        "Abliteration": {
+                            "row_normalization": "none",
+                            "orthogonalize_direction": False,
+                            "good_prompts": self.pinned_prompts("red red"),
+                            "bad_prompts": self.pinned_prompts("blue blue"),
+                        }
+                    },
+                    "scorer": {"KLDivergence": {"prompts": self.pinned_prompts("green red")}},
+                }
+            )
+        )
         return source
 
     def test_two_shard_qwen4_modifies_every_routed_and_shared_expert(self):
@@ -180,7 +236,11 @@ class IndexedRunnerTest(unittest.TestCase):
         child = {}
         for shard in export.glob("*.safetensors"):
             child.update(load_file(shard))
-        writers = [name for name in source if name.endswith(("mlp.experts.down_proj", "mlp.shared_expert.down_proj.weight"))]
+        writers = [
+            name
+            for name in source
+            if name.endswith(("mlp.experts.down_proj", "mlp.shared_expert.down_proj.weight"))
+        ]
         self.assertEqual(len(writers), 4)
         for name in writers:
             changed = child[name].ne(source[name])
@@ -218,33 +278,66 @@ class IndexedRunnerTest(unittest.TestCase):
         helper.write_text(
             "#!/bin/sh\n"
             "printf '%s\\n' "
-            + shlex.quote(json.dumps({
-                "schema": "brewery.weight-runtime.v1", "jobs": ["weight_inspect", "weight_propose", "weight_apply"],
-                "formats": ["gguf", "hf", "safetensors"], "visual": False, "packed": False,
-            })) + "\n"
+            + shlex.quote(
+                json.dumps(
+                    {
+                        "schema": "brewery.weight-runtime.v1",
+                        "jobs": ["weight_inspect", "weight_propose", "weight_apply"],
+                        "formats": ["gguf", "hf", "safetensors"],
+                        "visual": False,
+                        "packed": False,
+                    }
+                )
+            )
+            + "\n"
         )
         admission = self.work / "fixture-admission"
-        admission.write_text("#!/bin/sh\n[ \"$1\" = --wait ] && [ \"$2\" = -- ] || exit 1\nshift 2\nexec \"$@\"\n")
+        admission.write_text('#!/bin/sh\n[ "$1" = --wait ] && [ "$2" = -- ] || exit 1\nshift 2\nexec "$@"\n')
         for path in (adapter, helper, admission):
             path.chmod(0o700)
         config = self.work / "worker.json"
-        config.write_text(json.dumps({
-            "root": str(self.work / "worker"), "engine": str(adapter), "source_roots": [str(self.source)],
-            "admission": str(admission), "disk_reserve_bytes": 0,
-            "engine_env": {"BREWERY_HERETIC_RUNTIME": str(self.runtime), "BREWERY_ALLOW_GPU_LOAD": "1"},
-        }))
+        config.write_text(
+            json.dumps(
+                {
+                    "root": str(self.work / "worker"),
+                    "engine": str(adapter),
+                    "source_roots": [str(self.source)],
+                    "admission": str(admission),
+                    "disk_reserve_bytes": 0,
+                    "engine_env": {
+                        "BREWERY_HERETIC_RUNTIME": str(self.runtime),
+                        "BREWERY_ALLOW_GPU_LOAD": "1",
+                    },
+                }
+            )
+        )
         dispatch = self.work / "dispatch.json"
-        dispatch.write_text(json.dumps({"hosts": {"fixture": {
-            "local": True, "worker": str(bin_dir / "brewery-worker"), "config": str(config),
-        }}}))
+        dispatch.write_text(
+            json.dumps(
+                {
+                    "hosts": {
+                        "fixture": {
+                            "local": True,
+                            "worker": str(bin_dir / "brewery-worker"),
+                            "config": str(config),
+                        }
+                    }
+                }
+            )
+        )
         env = {
-            "PATH": "/usr/bin:/bin", "HOME": str(self.work), "TMPDIR": str(self.work),
-            "BREWERY_LISTEN": "127.0.0.1:0", "BREWERY_DATA": str(self.work / "state"),
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(self.work),
+            "TMPDIR": str(self.work),
+            "BREWERY_LISTEN": "127.0.0.1:0",
+            "BREWERY_DATA": str(self.work / "state"),
             "BREWERY_DISPATCH": str(bin_dir / "brewery-dispatch"),
-            "BREWERY_DISPATCH_CONFIG": str(dispatch), "BREWERY_POLL_MS": "50",
+            "BREWERY_DISPATCH_CONFIG": str(dispatch),
+            "BREWERY_POLL_MS": "50",
             "BREWERY_LOCAL_EDIT_DISPATCH": str(bin_dir / "brewery-dispatch"),
             "BREWERY_LOCAL_EDIT_WORKER": str(bin_dir / "brewery-worker"),
-            "BREWERY_LOCAL_EDIT_ENGINE": str(adapter), "BREWERY_LOCAL_EDIT_HELPER": str(helper),
+            "BREWERY_LOCAL_EDIT_ENGINE": str(adapter),
+            "BREWERY_LOCAL_EDIT_HELPER": str(helper),
         }
         with sockets.open("wb") as log:
             server = subprocess.Popen([bin_dir / "brewery"], env=env, stdout=log, stderr=log)
@@ -260,7 +353,10 @@ class IndexedRunnerTest(unittest.TestCase):
 
             def post(path, body=None, *, status=200):
                 payload = json.dumps(body).encode() if body is not None else None
-                headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+                headers = {
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                }
                 if path == "/mcp":
                     headers.update(session)
                 with http.open(Request(match[1] + path, payload, headers), timeout=15) as result:
@@ -271,23 +367,49 @@ class IndexedRunnerTest(unittest.TestCase):
                         return None
                     return json.load(result)
 
-            post("/api/admin/actions", {"action": "set_weight_editor", "worker": "fixture",
-                                        "revision": 0, "enabled": True})
-            parent = post("/api/models", {"host": "fixture", "kind": "hf", "path": str(self.source)}, status=201)
-            initialization = post("/mcp", {
-                "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                           "clientInfo": {"name": "indexed-heretic-fixture", "version": "1"}},
-            })
+            post(
+                "/api/admin/actions",
+                {"action": "set_weight_editor", "worker": "fixture", "revision": 0, "enabled": True},
+            )
+            parent = post(
+                "/api/models", {"host": "fixture", "kind": "hf", "path": str(self.source)}, status=201
+            )
+            initialization = post(
+                "/mcp",
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "indexed-heretic-fixture", "version": "1"},
+                    },
+                },
+            )
             self.assertIn("result", initialization)
             pin = tree_pin(self.source)
             for number in range(2):
-                response = post("/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                                    "params": {"name": "run_heretic", "arguments": {
-                                        "parent_id": parent["id"], "base_sha256": pin,
-                                        "profile": self.profile, "trials": 1, "trial_index": 0, "seed": 0,
-                                        "idempotency_key": f"indexed-heretic-{number}",
-                                    }}})
+                response = post(
+                    "/mcp",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "run_heretic",
+                            "arguments": {
+                                "parent_id": parent["id"],
+                                "base_sha256": pin,
+                                "profile": self.profile,
+                                "trials": 1,
+                                "trial_index": 0,
+                                "seed": 0,
+                                "idempotency_key": f"indexed-heretic-{number}",
+                            },
+                        },
+                    },
+                )
                 self.assertIn("result", response)
                 rpc = response["result"]
                 self.assertFalse(rpc.get("isError"), rpc)

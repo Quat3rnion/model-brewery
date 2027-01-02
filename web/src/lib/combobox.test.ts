@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { disambiguate, exactMatch, filterOptions, stepIndex, type ComboOption } from './combobox';
-import { completionText, parseSuggestions, prefixFor, PathSuggester, type PathState } from './paths';
+import {
+  completionText,
+  parseSuggestions,
+  prefixFor,
+  PathSuggester,
+  type PathState,
+} from './paths';
 import { hostOptions, modelOptions, nameSuggestions, visibleChecklist } from './pickers';
 import { ApiError } from './api';
 import type { Host, Model } from './types';
@@ -22,21 +28,37 @@ describe('filterOptions', () => {
     expect(filterOptions(opts, '  ')).toBe(opts);
   });
   it('ranks label prefix before label contains before other fields', () => {
-    const o: ComboOption[] = [{ value: 'a', label: 'x', detail: 'model' }, { value: 'b', label: 'my model' }, { value: 'c', label: 'model one' }];
+    const o: ComboOption[] = [
+      { value: 'a', label: 'x', detail: 'model' },
+      { value: 'b', label: 'my model' },
+      { value: 'c', label: 'model one' },
+    ];
     expect(filterOptions(o, 'model').map((x) => x.value)).toEqual(['c', 'b', 'a']);
   });
 });
 
 describe('labels and selection', () => {
   it('appends the ID to duplicate labels only', () => {
-    const d = disambiguate([{ value: 'm1', label: 'Qwen' }, { value: 'm2', label: 'Qwen' }, { value: 'm3', label: 'Granite' }]);
+    const d = disambiguate([
+      { value: 'm1', label: 'Qwen' },
+      { value: 'm2', label: 'Qwen' },
+      { value: 'm3', label: 'Granite' },
+    ]);
     expect(d.map((o) => o.label)).toEqual(['Qwen (m1)', 'Qwen (m2)', 'Granite']);
   });
   it('exact match by label or value, never a disabled or ambiguous one', () => {
     expect(exactMatch(opts, 'frame')?.value).toBe('h1');
     expect(exactMatch(opts, 'H3')?.value).toBe('h3');
     expect(exactMatch(opts, 'gpu2')).toBeNull();
-    expect(exactMatch([{ value: 'a', label: 'x' }, { value: 'b', label: 'X' }], 'x')).toBeNull();
+    expect(
+      exactMatch(
+        [
+          { value: 'a', label: 'x' },
+          { value: 'b', label: 'X' },
+        ],
+        'x',
+      ),
+    ).toBeNull();
   });
   it('steps over disabled options and stops at the ends', () => {
     expect(stepIndex(opts, 0, 1)).toBe(2);
@@ -82,7 +104,17 @@ describe('picker options', () => {
 
 describe('path suggestions', () => {
   it('parses items, drops relative or unknown kinds, keeps truncated', () => {
-    expect(parseSuggestions({ items: [{ path: '/a', kind: 'directory' }, { path: 'rel', kind: 'file' }, { path: '/b', kind: 'link' }, { path: '/a', kind: 'directory' }], truncated: true })).toEqual({
+    expect(
+      parseSuggestions({
+        items: [
+          { path: '/a', kind: 'directory' },
+          { path: 'rel', kind: 'file' },
+          { path: '/b', kind: 'link' },
+          { path: '/a', kind: 'directory' },
+        ],
+        truncated: true,
+      }),
+    ).toEqual({
       items: [{ path: '/a', kind: 'directory' }],
       truncated: true,
     });
@@ -101,10 +133,17 @@ describe('path suggestions', () => {
     beforeEach(() => vi.useFakeTimers());
     afterEach(() => vi.useRealTimers());
     const setup = () => {
-      const calls: { host: string; prefix: string; signal: AbortSignal; resolve: (v: unknown) => void; reject: (e: unknown) => void }[] = [];
+      const calls: {
+        host: string;
+        prefix: string;
+        signal: AbortSignal;
+        resolve: (v: unknown) => void;
+        reject: (e: unknown) => void;
+      }[] = [];
       const states: PathState[] = [];
       const s = new PathSuggester(
-        (host, prefix, signal) => new Promise((resolve, reject) => calls.push({ host, prefix, signal, resolve, reject })),
+        (host, prefix, signal) =>
+          new Promise((resolve, reject) => calls.push({ host, prefix, signal, resolve, reject })),
         (st) => states.push(st),
         100,
       );
@@ -128,7 +167,11 @@ describe('path suggestions', () => {
       await vi.advanceTimersByTimeAsync(100);
       calls[1].resolve({ items: [{ path: '/m/gpu', kind: 'file' }], truncated: false });
       await vi.runAllTimersAsync();
-      expect(last()).toMatchObject({ status: 'ready', host: 'gpu2', items: [{ path: '/m/gpu', kind: 'file' }] });
+      expect(last()).toMatchObject({
+        status: 'ready',
+        host: 'gpu2',
+        items: [{ path: '/m/gpu', kind: 'file' }],
+      });
     });
     it('offline worker is an error with a message; missing endpoint is unavailable', async () => {
       const { s, calls, last } = setup();

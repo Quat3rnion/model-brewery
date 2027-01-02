@@ -32,11 +32,14 @@ def load(directory):
     weights_file = directory / "model.safetensors"
     truth_file = directory / "ground-truth.v1.json"
     truth = json.loads(truth_file.read_text())
-    if (config["schema"] != program.SCHEMA or truth["schema_version"] != 1
-            or truth["program"] != config["program"]
-            or truth["compiler_commit"] != config["compiler_commit"]
-            or truth["model_sha256"] != program.digest(weights_file)
-            or truth["config_sha256"] != program.digest(directory / "config.json")):
+    if (
+        config["schema"] != program.SCHEMA
+        or truth["schema_version"] != 1
+        or truth["program"] != config["program"]
+        or truth["compiler_commit"] != config["compiler_commit"]
+        or truth["model_sha256"] != program.digest(weights_file)
+        or truth["config_sha256"] != program.digest(directory / "config.json")
+    ):
         raise ValueError("Ground truth does not match the compiled model")
     return config, load_file(weights_file), truth
 
@@ -64,9 +67,16 @@ def evaluate(sites, score):
     yes = [site["score"] for site in ranking if site["compiler_site"]]
     no = [site["score"] for site in ranking if not site["compiler_site"]]
     auc = sum(float(a > b) + 0.5 * (a == b) for a in yes for b in no) / (len(yes) * len(no)) if no else None
-    return dict(evaluation="ranking" if no else "recall_only", sites=len(ranking),
-                compiler_sites=top_k, top_k=top_k, precision=found / top_k if no else None,
-                recall=found / top_k, roc_auc=auc, ranking=ranking)
+    return dict(
+        evaluation="ranking" if no else "recall_only",
+        sites=len(ranking),
+        compiler_sites=top_k,
+        top_k=top_k,
+        precision=found / top_k if no else None,
+        recall=found / top_k,
+        roc_auc=auc,
+        ranking=ranking,
+    )
 
 
 def circuit(config, weights, truth):
@@ -94,8 +104,12 @@ def circuit(config, weights, truth):
     clean_blocks, corrupt_blocks = [], []
     forward(config, w, clean, jnp, softmax, capture=clean_blocks)
     forward(config, w, corrupt, jnp, softmax, capture=corrupt_blocks)
-    delta = jnp.stack([jnp.concatenate((a[0] - b[0], (a[2] - b[2])[None, ...]))
-                       for a, b in zip(clean_blocks, corrupt_blocks, strict=True)])
+    delta = jnp.stack(
+        [
+            jnp.concatenate((a[0] - b[0], (a[2] - b[2])[None, ...]))
+            for a, b in zip(clean_blocks, corrupt_blocks, strict=True)
+        ]
+    )
     zero = jnp.zeros_like(delta)
 
     def metric(tokens, offsets):
@@ -105,20 +119,40 @@ def circuit(config, weights, truth):
     corrupt_metric, gradient = jax.value_and_grad(lambda offsets: metric(corrupt, offsets))(zero)
     actual = float(corrupt_metric)
     attribution = np.asarray(gradient * delta)
-    positives = {(site["layer"], site.get("head", heads)) for op in truth["operations"]
-                 for site in op["sites"]}
+    positives = {
+        (site["layer"], site.get("head", heads)) for op in truth["operations"] for site in op["sites"]
+    }
     sites = []
     for layer, component in np.ndindex(delta.shape[:2]):
         score = float(np.abs(attribution[layer, component].sum(axis=-1)).sum())
         patched = float(metric(corrupt, zero.at[layer, component].set(delta[layer, component])))
-        site = (dict(role="head_out", head=component) if component < heads else dict(role="ffn_out"))
-        sites.append(dict(layer=layer, **site, compiler_site=(layer, component) in positives,
-                          attribution_score=score, patched_delta=patched - actual))
-    common = dict(program=name, clean=clean, corrupt=corrupt, clean_output=clean_output,
-                  corrupt_output=corrupt_output, target=target, contrast=contrast, output_position=pos,
-                  clean_metric=float(metric(clean, zero)), corrupt_metric=actual)
-    missed = [site for site in sites if site["compiler_site"]
-              and site["attribution_score"] == 0 and site["patched_delta"] != 0]
+        site = dict(role="head_out", head=component) if component < heads else dict(role="ffn_out")
+        sites.append(
+            dict(
+                layer=layer,
+                **site,
+                compiler_site=(layer, component) in positives,
+                attribution_score=score,
+                patched_delta=patched - actual,
+            )
+        )
+    common = dict(
+        program=name,
+        clean=clean,
+        corrupt=corrupt,
+        clean_output=clean_output,
+        corrupt_output=corrupt_output,
+        target=target,
+        contrast=contrast,
+        output_position=pos,
+        clean_metric=float(metric(clean, zero)),
+        corrupt_metric=actual,
+    )
+    missed = [
+        site
+        for site in sites
+        if site["compiler_site"] and site["attribution_score"] == 0 and site["patched_delta"] != 0
+    ]
     return [
         dict(common, method="attribution_patching", zero_attribution_sites_with_patch_effect=missed)
         | evaluate(sites, lambda site: site["attribution_score"]),
@@ -159,8 +193,14 @@ def subspace_matches(operations, layer, decoder, seen):
         projected = np.linalg.norm(decoder[:, op["residual_indices"]], axis=1)
         cosines = np.divide(projected, norms, out=np.zeros_like(norms), where=valid).clip(0, 1)
         feature = int(np.argmax(np.where(valid, cosines, -1))) if valid.any() else None
-        matches.append(dict(operation=op["label"], layer=layer, feature=feature,
-                            cosine=float(cosines[feature]) if feature is not None else None))
+        matches.append(
+            dict(
+                operation=op["label"],
+                layer=layer,
+                feature=feature,
+                cosine=float(cosines[feature]) if feature is not None else None,
+            )
+        )
     return matches
 
 
@@ -180,7 +220,7 @@ def fit_features(specs, artifact_dir):
     metrics = []
     for layer, rows in rows_by_layer.items():
         x = torch.from_numpy(rows)
-        train, heldout = x[:len(x) * 3 // 4], x[len(x) * 3 // 4:]
+        train, heldout = x[: len(x) * 3 // 4], x[len(x) * 3 // 4 :]
         if methods == 1:
             train, heldout = train[:, 0], heldout[:, 0]
             weights, norm, report = train_sae.fit(train, heldout, **TRAIN)
@@ -194,14 +234,29 @@ def fit_features(specs, artifact_dir):
             decoders = weights["W_dec"]
         ref = artifact_dir / f"layer-{layer}.safetensors"
         save_file(weights, ref)
-        metrics.append(dict(layer=layer, train_rows=len(train), heldout_rows=len(heldout),
-                            weights_sha256=program.digest(ref), reconstruction=report))
+        metrics.append(
+            dict(
+                layer=layer,
+                train_rows=len(train),
+                heldout_rows=len(heldout),
+                weights_sha256=program.digest(ref),
+                reconstruction=report,
+            )
+        )
         seen = active.gt(0).any(dim=0).numpy()
         for side, (_, _, truth) in enumerate(specs):
-            matches[side].extend(subspace_matches(feature_operations(truth), layer, decoders[side].numpy(), seen))
+            matches[side].extend(
+                subspace_matches(feature_operations(truth), layer, decoders[side].numpy(), seen)
+            )
     means = [float(np.mean([m["cosine"] for m in side if m["cosine"] is not None])) for side in matches]
-    return dict(torch=torch.__version__, train=TRAIN, split_seed=SPLIT_SEED, layers=metrics,
-                best_matches=matches, mean_best_cosine=means)
+    return dict(
+        torch=torch.__version__,
+        train=TRAIN,
+        split_seed=SPLIT_SEED,
+        layers=metrics,
+        best_matches=matches,
+        mean_best_cosine=means,
+    )
 
 
 def build(directory):
@@ -211,8 +266,11 @@ def build(directory):
     for name in (*PAIRS, PADDED, "sort_descending"):
         model_dir = directory / name
         model_dir.mkdir()
-        subprocess.run([sys.executable, "-B", str(Path(program.__file__)), "compile", name, model_dir],
-                       check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            [sys.executable, "-B", str(Path(program.__file__)), "compile", name, model_dir],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
         spec = load(model_dir)
         models[name] = (spec, model_ref(spec[2], model_dir))
         config, weights, truth = spec
@@ -235,8 +293,13 @@ def build(directory):
     if specs[0][2]["residual_labels"] != specs[1][2]["residual_labels"]:
         raise ValueError("Paired models do not share residual coordinates")
     methods["x6"].append({"programs": names} | fit_features(specs, directory / "crosscoder"))
-    return dict(schema_version=1, qualification="not release-qualified", backend="cpu",
-                models=[ref for _, ref in models.values()], methods=methods)
+    return dict(
+        schema_version=1,
+        qualification="not release-qualified",
+        backend="cpu",
+        models=[ref for _, ref in models.values()],
+        methods=methods,
+    )
 
 
 def main():

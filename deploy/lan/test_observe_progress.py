@@ -74,33 +74,56 @@ class TestObserve(unittest.TestCase):
         self.path = self.source / "z-first.safetensors"
         self.path.write_bytes(b"x" * 128)
         (self.source / "a-last.safetensors").write_bytes(b"y" * 128)
-        self.write(self.receipt, {"schema": "model-brewery.source-publication.v1",
-                                 "model_dir": str(self.source),
-                                 "files": {p.name: {"size": 128} for p in self.source.iterdir()}})
-        self.layout = Layout(run, self.source, self.receipt,
-                             hashlib.sha256(self.receipt.read_bytes()).hexdigest())
+        self.write(
+            self.receipt,
+            {
+                "schema": "model-brewery.source-publication.v1",
+                "model_dir": str(self.source),
+                "files": {p.name: {"size": 128} for p in self.source.iterdir()},
+            },
+        )
+        self.layout = Layout(
+            run, self.source, self.receipt, hashlib.sha256(self.receipt.read_bytes()).hexdigest()
+        )
         binary = run / "bin/brewery"
-        subprocess.run(["cc", "-x", "c", "-", "-o", binary], input=FIXTURE,
-                       text=True, check=True)
+        subprocess.run(["cc", "-x", "c", "-", "-o", binary], input=FIXTURE, text=True, check=True)
         for name in ("brewery-dispatch", "brewery-worker", "brewery-engine"):
             shutil.copyfile(binary, binary.with_name(name))
             binary.with_name(name).chmod(0o700)
-        self.write(run / "dispatch.json", {"hosts": {"local-sm120": {
-            "local": True, "config": str(run / "worker.json"),
-            "worker": str(run / "bin/brewery-worker")}}})
-        self.write(run / "worker.json", {"root": str(run / "worker"),
-                                        "source_roots": [str(self.source)],
-                                        "engine": str(run / "bin/brewery-engine")})
+        self.write(
+            run / "dispatch.json",
+            {
+                "hosts": {
+                    "local-sm120": {
+                        "local": True,
+                        "config": str(run / "worker.json"),
+                        "worker": str(run / "bin/brewery-worker"),
+                    }
+                }
+            },
+        )
+        self.write(
+            run / "worker.json",
+            {
+                "root": str(run / "worker"),
+                "source_roots": [str(self.source)],
+                "engine": str(run / "bin/brewery-engine"),
+            },
+        )
         self.state("queued")
-        self.env = {**os.environ, "BREWERY_DATA": str(run / "controller"),
-                    "BREWERY_DISPATCH": str(run / "bin/brewery-dispatch"),
-                    "BREWERY_DISPATCH_CONFIG": str(run / "dispatch.json"),
-                    "BREWERY_WORKER_CONFIG": str(run / "worker.json"),
-                    "FIXTURE_WORKER": str(run / "bin/brewery-worker"),
-                    "FIXTURE_ENGINE": str(run / "bin/brewery-engine"),
-                    "FIXTURE_INPUT": str(self.path), "FIXTURE_JOB": JOB,
-                    "FIXTURE_WORK": str(self.job / "work"),
-                    "FIXTURE_ENGINE_INPUT": str(self.job / "engine-input.json")}
+        self.env = {
+            **os.environ,
+            "BREWERY_DATA": str(run / "controller"),
+            "BREWERY_DISPATCH": str(run / "bin/brewery-dispatch"),
+            "BREWERY_DISPATCH_CONFIG": str(run / "dispatch.json"),
+            "BREWERY_WORKER_CONFIG": str(run / "worker.json"),
+            "FIXTURE_WORKER": str(run / "bin/brewery-worker"),
+            "FIXTURE_ENGINE": str(run / "bin/brewery-engine"),
+            "FIXTURE_INPUT": str(self.path),
+            "FIXTURE_JOB": JOB,
+            "FIXTURE_WORK": str(self.job / "work"),
+            "FIXTURE_ENGINE_INPUT": str(self.job / "engine-input.json"),
+        }
 
     @staticmethod
     def write(path, value):
@@ -108,17 +131,23 @@ class TestObserve(unittest.TestCase):
         path.chmod(0o600)
 
     def state(self, state):
-        job = {"kind": "inspect", "inputs": [{"host": "local-sm120", "kind": "hf",
-                                             "path": str(self.source)}]}
-        self.write(self.job / "state.json", {"action": "start", "cancel": False,
-                                           "job": job, "reply": {"state": state}})
+        job = {"kind": "inspect", "inputs": [{"host": "local-sm120", "kind": "hf", "path": str(self.source)}]}
+        self.write(
+            self.job / "state.json",
+            {"action": "start", "cancel": False, "job": job, "reply": {"state": state}},
+        )
         self.write(self.job / "engine-input.json", job)
 
     def start(self, binary="brewery", args=(), ready=True, **env):
-        proc = self.enterContext(subprocess.Popen(
-            [self.layout.run / "bin" / binary, *args], env={**self.env, **env},
-            start_new_session=True, stdout=subprocess.PIPE, text=True,
-        ))
+        proc = self.enterContext(
+            subprocess.Popen(
+                [self.layout.run / "bin" / binary, *args],
+                env={**self.env, **env},
+                start_new_session=True,
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+        )
         self.addCleanup(self.stop, proc)
         if ready:
             self.assertTrue(select.select([proc.stdout], [], [], 3)[0], "fixture did not start")
@@ -136,11 +165,17 @@ class TestObserve(unittest.TestCase):
         snapshot = observe(self.layout)
         self.assertEqual(snapshot["job_id"], JOB)
         self.assertEqual(snapshot["schema"], "brewery-live-progress-v1")
-        self.assertEqual(snapshot["progress_detail"], {
-            "phase": "Resolving input (observed file)", "unit": "bytes",
-            "completed": 17, "total": 128, "current_file": "z-first.safetensors",
-            "updated_at_ms": snapshot["observed_at_ms"],
-        })
+        self.assertEqual(
+            snapshot["progress_detail"],
+            {
+                "phase": "Resolving input (observed file)",
+                "unit": "bytes",
+                "completed": 17,
+                "total": 128,
+                "current_file": "z-first.safetensors",
+                "updated_at_ms": snapshot["observed_at_ms"],
+            },
+        )
         self.path.write_bytes(b"x" * 127)
         self.assertIsNone(observe(self.layout))
 
@@ -150,14 +185,22 @@ class TestObserve(unittest.TestCase):
             file.truncate(2 * 1024 * 1024)
         for path in (first, second):
             path.chmod(0o400)
-        self.write(self.receipt, {"schema": "model-brewery.source-publication.v1",
-                                 "model_dir": str(self.source),
-                                 "files": {p.name: {"size": p.stat().st_size}
-                                           for p in (first, second)}})
+        self.write(
+            self.receipt,
+            {
+                "schema": "model-brewery.source-publication.v1",
+                "model_dir": str(self.source),
+                "files": {p.name: {"size": p.stat().st_size} for p in (first, second)},
+            },
+        )
         binary = self.layout.exe("brewery-worker")
-        self.layout = Layout(self.layout.run, self.source, self.receipt,
-                             hashlib.sha256(self.receipt.read_bytes()).hexdigest(),
-                             hashlib.sha256(binary.read_bytes()).hexdigest())
+        self.layout = Layout(
+            self.layout.run,
+            self.source,
+            self.receipt,
+            hashlib.sha256(self.receipt.read_bytes()).hexdigest(),
+            hashlib.sha256(binary.read_bytes()).hexdigest(),
+        )
         proc = self.start(FIXTURE_PREFIX=str(first), FIXTURE_INPUT=str(second))
         detail = observe(self.layout)["progress_detail"]
         self.assertTrue(detail["estimated"])
@@ -187,8 +230,9 @@ class TestObserve(unittest.TestCase):
         dist.mkdir()
         output = dist / "live-progress/current.json"
         stop = threading.Event()
-        thread = threading.Thread(target=watch, args=(output, stop), kwargs={
-            "layout": self.layout, "interval": 0.02, "stale": 0.5})
+        thread = threading.Thread(
+            target=watch, args=(output, stop), kwargs={"layout": self.layout, "interval": 0.02, "stale": 0.5}
+        )
         thread.start()
         try:
             self.wait_until(output.exists)

@@ -74,9 +74,7 @@ def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
 
     split = raw.get("split", "fit")
     if not isinstance(split, str) or split in FORBIDDEN_SPLITS or split not in ALLOWED_SPLITS:
-        raise ValueError(
-            f"contrastive_lora only permits fit/train split; refused split={split!r}"
-        )
+        raise ValueError(f"contrastive_lora only permits fit/train split; refused split={split!r}")
 
     rank = raw.get("rank", DEFAULT_RANK)
     if isinstance(rank, bool) or not isinstance(rank, int) or not (MIN_RANK <= rank <= MAX_RANK):
@@ -188,17 +186,13 @@ def load_fit_split(
     Strictly refuses `screen`, `held_out`, and `final_gate` partitions or rows.
     """
     if requested_split in FORBIDDEN_SPLITS or requested_split not in ALLOWED_SPLITS:
-        raise ValueError(
-            f"refused to read non-fit split {requested_split!r}; only fit/train is permitted"
-        )
+        raise ValueError(f"refused to read non-fit split {requested_split!r}; only fit/train is permitted")
     if not isinstance(dataset, dict):
         raise ValueError("evaluation set payload must be a JSON object")
 
     top_partition = dataset.get("partition")
     if isinstance(top_partition, str) and top_partition in FORBIDDEN_SPLITS:
-        raise ValueError(
-            f"refused to train on forbidden evaluation partition {top_partition!r}"
-        )
+        raise ValueError(f"refused to train on forbidden evaluation partition {top_partition!r}")
     top_split = dataset.get("split")
     if isinstance(top_split, str) and top_split in FORBIDDEN_SPLITS:
         raise ValueError(f"refused to train on forbidden split {top_split!r}")
@@ -258,9 +252,7 @@ def load_fit_split(
     return positives, negatives
 
 
-def compute_kl_divergence_lists(
-    policy_logits: list[list[float]], ref_logits: list[list[float]]
-) -> float:
+def compute_kl_divergence_lists(policy_logits: list[list[float]], ref_logits: list[list[float]]) -> float:
     """Pure-Python reference mean KL(p_ref || p_policy) >= 0 for CPU testing."""
     if not policy_logits or len(policy_logits) != len(ref_logits):
         raise ValueError("policy_logits and ref_logits must have matching non-empty batch size")
@@ -347,7 +339,6 @@ def compute_contrastive_kl_loss(
         relative to the policy distribution via a smooth bounded DPO-style
         log-sigmoid margin against the frozen reference top-1 token.
     """
-    import torch
     import torch.nn.functional as F
 
     mean_kl = compute_kl_divergence(policy_neg_logits, ref_neg_logits)
@@ -540,12 +531,10 @@ def run_training(
     # Precompute frozen reference last-token logits before attaching LoRA.
     with torch.no_grad():
         ref_pos_logits = [
-            base_model(input_ids=ids, use_cache=False).logits[:, -1, :].detach().cpu()
-            for ids in pos_inputs
+            base_model(input_ids=ids, use_cache=False).logits[:, -1, :].detach().cpu() for ids in pos_inputs
         ]
         ref_neg_logits = [
-            base_model(input_ids=ids, use_cache=False).logits[:, -1, :].detach().cpu()
-            for ids in neg_inputs
+            base_model(input_ids=ids, use_cache=False).logits[:, -1, :].detach().cpu() for ids in neg_inputs
         ]
 
     lora_cfg = LoraConfig(

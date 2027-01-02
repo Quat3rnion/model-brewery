@@ -1,4 +1,5 @@
 """Tiny indexed BF16 snapshot; no production weights or worker required."""
+
 import hashlib
 import importlib.util
 import json
@@ -64,15 +65,19 @@ class Hy4Plan(unittest.TestCase):
             self.assertEqual(report["resident_delta_bytes"], 65536)
             self.assertEqual(report["engram"]["file_offset"] % 65536, 0)
             self.assertEqual(report["engram"]["disk_bytes"], 576)
-            self.assertEqual(report["source_metadata_read_bytes"], sum(map(len, source_metadata.values())) + 16 + len(head))
-            table, = report["engram"]["tables"]
+            self.assertEqual(
+                report["source_metadata_read_bytes"], sum(map(len, source_metadata.values())) + 16 + len(head)
+            )
+            (table,) = report["engram"]["tables"]
             self.assertEqual((table["source"], table["rows"], table["qtype"]), (ENGRAM, 3, 30))
             self.assertEqual(report["file_bytes"], table["file_offset"] + 576)
             self.assertFalse(report["payload_verified"])
             self.assertFalse(report["runtime_ready"])
             self.assertEqual({p.name for p in root.iterdir()}, {shard, *source_metadata})
             with self.assertRaisesRegex(ValueError, "exact"):
-                plan.plan(root, q, pin, {TARGET.replace("down", "up"): "Q8_0"}, pins=pins, schema=lambda _: schema)
+                plan.plan(
+                    root, q, pin, {TARGET.replace("down", "up"): "Q8_0"}, pins=pins, schema=lambda _: schema
+                )
             with (root / shard).open("r+b") as f:
                 f.write(struct.pack("<Q", (1 << 20) + 1))
             with self.assertRaisesRegex(ValueError, "read budget"):

@@ -23,8 +23,12 @@ export interface PollerOptions<T> {
 const running = new Set<Poller<never>>();
 if (typeof window !== 'undefined') {
   // Timers are throttled or stopped while a tab is hidden or a computer sleeps.
-  const wake = () => { for (const poller of [...running]) void poller.refresh(); };
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') wake(); });
+  const wake = () => {
+    for (const poller of [...running]) void poller.refresh();
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') wake();
+  });
   window.addEventListener('online', wake);
 }
 
@@ -34,12 +38,18 @@ export class Poller<T> {
   #request: AbortController | null = null;
   #failures = 0;
 
-  constructor(options: PollerOptions<T>) { this.#options = options; }
+  constructor(options: PollerOptions<T>) {
+    this.#options = options;
+  }
 
-  get active(): boolean { return this.#timer !== null || this.#request !== null; }
+  get active(): boolean {
+    return this.#timer !== null || this.#request !== null;
+  }
 
   /** Start the loop. Does nothing if it already runs. */
-  start() { if (!this.active) void this.refresh(); }
+  start() {
+    if (!this.active) void this.refresh();
+  }
 
   stop() {
     if (this.#timer) clearTimeout(this.#timer);
@@ -51,7 +61,9 @@ export class Poller<T> {
   }
 
   /** Read now. Replaces a waiting timer and a request in flight, so an older answer cannot win. */
-  refresh(): Promise<void> { return this.#read(true); }
+  refresh(): Promise<void> {
+    return this.#read(true);
+  }
 
   async #read(asked: boolean): Promise<void> {
     if (this.#timer) clearTimeout(this.#timer);
@@ -62,7 +74,10 @@ export class Poller<T> {
     running.add(this as unknown as Poller<never>);
     const { load, done, failed, slow, every, timeoutMs = TIMEOUT_MS } = this.#options;
     const late = slow && setTimeout(slow, SLOW_MS);
-    const timeout = setTimeout(() => request.abort(new Error('The controller did not answer in time.')), timeoutMs);
+    const timeout = setTimeout(
+      () => request.abort(new Error('The controller did not answer in time.')),
+      timeoutMs,
+    );
     // Settle on abort even if the load function ignores the signal.
     const aborted = new Promise<never>((_, reject) => {
       request.signal.addEventListener('abort', () => reject(request.signal.reason), { once: true });
@@ -88,8 +103,13 @@ export class Poller<T> {
       this.stop();
       return;
     }
-    const delay = this.#failures ? Math.max(period, Math.min(MAX_BACKOFF_MS, RETRY_MS * 2 ** this.#failures)) : period;
+    const delay = this.#failures
+      ? Math.max(period, Math.min(MAX_BACKOFF_MS, RETRY_MS * 2 ** this.#failures))
+      : period;
     const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-    this.#timer = setTimeout(() => void this.#read(false), hidden ? Math.max(delay, HIDDEN_MS) : delay);
+    this.#timer = setTimeout(
+      () => void this.#read(false),
+      hidden ? Math.max(delay, HIDDEN_MS) : delay,
+    );
   }
 }

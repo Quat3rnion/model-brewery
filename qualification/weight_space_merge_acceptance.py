@@ -21,10 +21,15 @@ def exercise(base, args, run):
     rpc_id = 0
 
     def send(path, data=None):
-        request = Request(base + path, data=None if data is None else json.dumps(data).encode(),
-                          headers={"Accept": "application/json, text/event-stream",
-                                   "Content-Type": "application/json",
-                                   "MCP-Protocol-Version": "2025-06-18"})
+        request = Request(
+            base + path,
+            data=None if data is None else json.dumps(data).encode(),
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+                "MCP-Protocol-Version": "2025-06-18",
+            },
+        )
         with http.open(request, timeout=600) as reply:
             return json.load(reply)
 
@@ -59,24 +64,51 @@ def exercise(base, args, run):
                 return state["result"]
         raise TimeoutError(job["id"])
 
-    send("/api/admin/actions", {"action": "set_weight_editor", "worker": "local",
-                                "revision": 0, "enabled": True})
-    init = rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
-                              "clientInfo": {"name": "W10 acceptance", "version": "1"}})
+    send(
+        "/api/admin/actions",
+        {"action": "set_weight_editor", "worker": "local", "revision": 0, "enabled": True},
+    )
+    init = rpc(
+        "initialize",
+        {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "W10 acceptance", "version": "1"},
+        },
+    )
     catalog = [t["name"] for t in rpc("tools/list", {})["tools"]]
     w8.require("merge_models" in catalog and "approve" not in catalog, "incorrect MCP catalog")
     w8.save(args.evidence, "mcp-session", {"initialize": init, "tools": catalog})
     w8.require(not call("list_models")["models"], "isolated Library is not empty")
-    model = submit("register_model", "model", host="local", kind="safetensors",
-                   path=str(w8.SAFE), name="Qwen2.5-0.5B-Instruct SafeTensors")
-    assets = submit("register_model", "assets", host="local", kind="assets",
-                    path=str(run / "assets"), name="Qwen2.5-0.5B-Instruct assets")
+    model = submit(
+        "register_model",
+        "model",
+        host="local",
+        kind="safetensors",
+        path=str(w8.SAFE),
+        name="Qwen2.5-0.5B-Instruct SafeTensors",
+    )
+    assets = submit(
+        "register_model",
+        "assets",
+        host="local",
+        kind="assets",
+        path=str(run / "assets"),
+        name="Qwen2.5-0.5B-Instruct assets",
+    )
     root = submit("create_scratch", "base", parent_id=model["id"], parent_sha256=w8.PINS[w8.SAFE])
     print("Created pinned scratch base", flush=True)
 
     def convert(revision, name):
-        result = wait(submit("convert_scratch_gguf", "convert-" + name,
-                             id=revision["id"], sha256=revision["sha256"], assets_id=assets["id"]))["gguf"]
+        result = wait(
+            submit(
+                "convert_scratch_gguf",
+                "convert-" + name,
+                id=revision["id"],
+                sha256=revision["sha256"],
+                assets_id=assets["id"],
+            )
+        )["gguf"]
         w8.require(result["revision_sha256"] == revision["sha256"], f"{name}: GGUF pin differs")
         return result
 
@@ -89,8 +121,13 @@ def exercise(base, args, run):
         {"method": "dare_linear", "drop_rate": 0.5, "seed": 2026},
         {"method": "dare_ties", "drop_rate": 0.5, "seed": 2026},
     ]
-    report = {"qualification": w8.QUALIFICATION, "controller": base, "base": root["sha256"],
-              "base_gguf": parent_gguf["sha256"], "cases": {}}
+    report = {
+        "qualification": w8.QUALIFICATION,
+        "controller": base,
+        "base": root["sha256"],
+        "base_gguf": parent_gguf["sha256"],
+        "cases": {},
+    }
     input_hashes = None
     for algorithm in methods:
         name = algorithm["method"]
@@ -107,39 +144,69 @@ def exercise(base, args, run):
         w8.require(input_hashes in (None, hashes), "direct edits did not reproduce the same input weights")
         input_hashes = hashes
         start = time.monotonic()
-        merged = submit("merge_models", name, base_id=root["id"], base_sha256=root["sha256"],
-                        algorithm=algorithm, inputs=parents)
-        w8.require(merged["state"] == "scratch" and merged["qualification"] == w8.QUALIFICATION
-                   and merged["provenance"]["parent_id"] == root["id"]
-                   and merged["provenance"]["merge"]["inputs"] == parents, f"{name}: provenance mismatch")
+        merged = submit(
+            "merge_models",
+            name,
+            base_id=root["id"],
+            base_sha256=root["sha256"],
+            algorithm=algorithm,
+            inputs=parents,
+        )
+        w8.require(
+            merged["state"] == "scratch"
+            and merged["qualification"] == w8.QUALIFICATION
+            and merged["provenance"]["parent_id"] == root["id"]
+            and merged["provenance"]["merge"]["inputs"] == parents,
+            f"{name}: provenance mismatch",
+        )
         w8.save(args.evidence, name + "-revision", merged)
         for i, parent in enumerate(parents):
             submit("discard_scratch", f"{name}-discard-input-{i}", id=parent["id"])
         diff = call("diff_tensors", a=root["id"], b=merged["id"])
         tensors = diff["tensors"]
-        w8.require(len(tensors) == 1 and tensors[0]["name"] == w8.TENSOR
-                   and tensors[0]["l2"] > 0, f"{name}: unexpected diff")
+        w8.require(
+            len(tensors) == 1 and tensors[0]["name"] == w8.TENSOR and tensors[0]["l2"] > 0,
+            f"{name}: unexpected diff",
+        )
         w8.save(args.evidence, name + "-tensor-diff", diff)
         scratch = run / "state" / "scratch"
-        check_merge(scratch / root["id"] / "model.safetensors", scratch / merged["id"] / "model.safetensors",
-                    w8.TENSOR, edits, [p["weight"] for p in parents], algorithm)
+        check_merge(
+            scratch / root["id"] / "model.safetensors",
+            scratch / merged["id"] / "model.safetensors",
+            w8.TENSOR,
+            edits,
+            [p["weight"] for p in parents],
+            algorithm,
+        )
         gguf = convert(merged, name)
         wait(submit("run_checks", "checks-" + name, id=merged["id"], sha256=merged["sha256"]))
         checks = call("get_checks", id=merged["id"])
         measured = checks["measured_report"]
         status = {k: checks[k]["status"] for k in ("integrity", "smoke", "behavior")}
-        w8.require(set(status.values()) == {"passed"} and len(measured["metrics"]) == 17
-                   and measured["runner_sha256"] == w8.PINS[w8.RUNNER]
-                   and measured["parent_gguf_sha256"] == parent_gguf["sha256"]
-                   and measured["revision_gguf_sha256"] == gguf["sha256"], f"{name}: checks differ")
-        report["cases"][name] = {"tensor_diff": tensors[0], "check_status": status,
-                                 "measured": measured, "elapsed_seconds": round(time.monotonic() - start, 1)}
+        w8.require(
+            set(status.values()) == {"passed"}
+            and len(measured["metrics"]) == 17
+            and measured["runner_sha256"] == w8.PINS[w8.RUNNER]
+            and measured["parent_gguf_sha256"] == parent_gguf["sha256"]
+            and measured["revision_gguf_sha256"] == gguf["sha256"],
+            f"{name}: checks differ",
+        )
+        report["cases"][name] = {
+            "tensor_diff": tensors[0],
+            "check_status": status,
+            "measured": measured,
+            "elapsed_seconds": round(time.monotonic() - start, 1),
+        }
         w8.save(args.evidence, "report", report)
-        print(f"{name}: {tensors[0]['changed_elements']} changed, L2={tensors[0]['l2']:.6f}; W4 passed",
-              flush=True)
+        print(
+            f"{name}: {tensors[0]['changed_elements']} changed, L2={tensors[0]['l2']:.6f}; W4 passed",
+            flush=True,
+        )
         submit("discard_scratch", "discard-" + name, id=merged["id"])
-    w8.require({m["id"] for m in call("list_models")["models"]} == {model["id"], assets["id"]},
-               "scratch revision leaked into the Library")
+    w8.require(
+        {m["id"] for m in call("list_models")["models"]} == {model["id"], assets["id"]},
+        "scratch revision leaked into the Library",
+    )
     report["status"] = "passed"
     w8.save(args.evidence, "report", report)
 
@@ -155,9 +222,16 @@ def main():
     args.web_dist = w8.ARB / "w8-accept/web"
     args.evidence = args.root / "evidence"
     args.evidence.mkdir(parents=True)
-    expected = {path: w8.PINS[path] for path in (
-        w8.SAFE, w8.QUANT, w8.RUNNER, w8.FIXTURES / "counterfact.json", w8.FIXTURES / "zsre.json",
-    )}
+    expected = {
+        path: w8.PINS[path]
+        for path in (
+            w8.SAFE,
+            w8.QUANT,
+            w8.RUNNER,
+            w8.FIXTURES / "counterfact.json",
+            w8.FIXTURES / "zsre.json",
+        )
+    }
     pins = {str(path): w8.sha(path) for path in expected}
     w8.require(all(pins[str(path)] == value for path, value in expected.items()), "input pin mismatch")
     pins.update({str(w8.HF / name): w8.sha(w8.HF / name) for name in w8.ASSETS})
@@ -176,14 +250,23 @@ def main():
         del dispatch["hosts"]["local"]["capabilities"]["trace"]
         w8.save(run, "dispatch", dispatch)
         log = args.evidence / "controller.log"
-        with log.open("w") as out, subprocess.Popen(
-            [args.bins / "brewery"], env=env, cwd=w8.REPO,
-            stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-        ) as process:
+        with (
+            log.open("w") as out,
+            subprocess.Popen(
+                [args.bins / "brewery"],
+                env=env,
+                cwd=w8.REPO,
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=out,
+            ) as process,
+        ):
             try:
                 for _ in range(200):
                     w8.require(process.poll() is None, "controller exited; see controller.log")
-                    match = re.search(r"^brewery listening on (http://127\.0\.0\.1:(\d+))$", log.read_text(), re.M)
+                    match = re.search(
+                        r"^brewery listening on (http://127\.0\.0\.1:(\d+))$", log.read_text(), re.M
+                    )
                     if match:
                         w8.require(int(match[2]) not in {0, 3000, 4095, 4141}, "unsafe controller port")
                         exercise(match[1], args, run)

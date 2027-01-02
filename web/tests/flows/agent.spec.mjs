@@ -8,13 +8,21 @@ const KEY = '/api/settings/agent-provider/key';
 const SESSIONS = '/api/agent/sessions';
 const SECRET = 'sk-synthetic-provider-key-0001';
 const provider = {
-  kind: 'anthropic', base_url: 'https://api.anthropic.com/v1', model: 'claude-fixture',
-  max_tokens: 1024, max_steps: 12, max_session_tokens: 100000, timeout_seconds: 180, request_timeout_seconds: 30,
+  kind: 'anthropic',
+  base_url: 'https://api.anthropic.com/v1',
+  model: 'claude-fixture',
+  max_tokens: 1024,
+  max_steps: 12,
+  max_session_tokens: 100000,
+  timeout_seconds: 180,
+  request_timeout_seconds: 30,
 };
 
 async function axe(page) {
   const { violations } = await new AxeBuilder({ page }).include('main').withTags(wcag).analyze();
-  expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map((n) => n.target) }))).toEqual([]);
+  expect(violations.map(({ id, nodes }) => ({ id, targets: nodes.map((n) => n.target) }))).toEqual(
+    [],
+  );
 }
 
 async function shot(page, info, name) {
@@ -29,20 +37,31 @@ function providerStore(controller, initial = { provider: null, key_configured: f
   const state = structuredClone(initial);
   controller.respond('GET', SETTINGS, () => ({ json: state }));
   controller.respond('PUT', SETTINGS, ({ body }) => {
-    if (state.provider && (state.provider.kind !== body.kind || state.provider.base_url !== body.base_url)) state.key_configured = false;
+    if (
+      state.provider &&
+      (state.provider.kind !== body.kind || state.provider.base_url !== body.base_url)
+    )
+      state.key_configured = false;
     state.provider = body;
     return { json: state };
   });
   controller.respond('PUT', KEY, () => {
-    if (!state.provider) return { status: 409, json: { error: 'Save a provider before you set its key' } };
+    if (!state.provider)
+      return { status: 409, json: { error: 'Save a provider before you set its key' } };
     state.key_configured = true;
     return { json: state };
   });
-  controller.respond('DELETE', KEY, () => { state.key_configured = false; return { json: state }; });
+  controller.respond('DELETE', KEY, () => {
+    state.key_configured = false;
+    return { json: state };
+  });
   return state;
 }
 
-test('Settings saves the provider and keeps the API key write-only', async ({ page, controller }, info) => {
+test('Settings saves the provider and keeps the API key write-only', async ({
+  page,
+  controller,
+}, info) => {
   providerStore(controller);
   await controller.open(page, 'settings');
   const panel = page.getByRole('region', { name: 'Agent model provider' });
@@ -64,7 +83,11 @@ test('Settings saves the provider and keeps the API key write-only', async ({ pa
   expect(controller.requests('PUT', KEY).map((r) => r.body)).toEqual([{ key: SECRET }]);
   await expect(panel.getByText('Configured', { exact: true })).toBeVisible();
   expect(await page.content()).not.toContain(SECRET);
-  expect(await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }))).not.toContain(SECRET);
+  expect(
+    await page.evaluate(
+      () => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }),
+    ),
+  ).not.toContain(SECRET);
   await shot(page, info, 'settings-provider');
   await axe(page);
 
@@ -76,7 +99,10 @@ test('Settings saves the provider and keeps the API key write-only', async ({ pa
   await expect(panel.getByText('Not configured', { exact: true })).toBeVisible();
 });
 
-test('Settings warns that an endpoint change removes the key and blocks bad limits', async ({ page, controller }) => {
+test('Settings warns that an endpoint change removes the key and blocks bad limits', async ({
+  page,
+  controller,
+}) => {
   providerStore(controller, { provider, key_configured: true });
   await controller.open(page, 'settings');
   const panel = page.getByRole('region', { name: 'Agent model provider' });
@@ -95,17 +121,36 @@ test('Settings warns that an endpoint change removes the key and blocks bad limi
 
   await steps.fill('8');
   await panel.getByRole('button', { name: 'Save provider' }).click();
-  await expect(panel.getByRole('status').filter({ hasText: 'Provider saved. Set the API key again.' })).toBeVisible();
-  expect(controller.requests('PUT', SETTINGS)[0].body).toMatchObject({ kind: 'openai', base_url: 'https://api.openai.com/v1', max_steps: 8 });
+  await expect(
+    panel.getByRole('status').filter({ hasText: 'Provider saved. Set the API key again.' }),
+  ).toBeVisible();
+  expect(controller.requests('PUT', SETTINGS)[0].body).toMatchObject({
+    kind: 'openai',
+    base_url: 'https://api.openai.com/v1',
+    max_steps: 8,
+  });
   await expect(panel.getByText('Not configured', { exact: true })).toBeVisible();
 });
 
-test('Agent starts a session, follows it live, opens scratch edits and cancels it', async ({ page, controller }, info) => {
+test('Agent starts a session, follows it live, opens scratch edits and cancels it', async ({
+  page,
+  controller,
+}, info) => {
   providerStore(controller, { provider, key_configured: true });
   const id = '00000000-0000-4000-8000-000000000001';
   const detail = {
-    id, goal: 'Lower refusals on layer 12', model_id: 'source-a', status: 'running', steps: 0, tokens: 0,
-    scratch_ids: [], job_ids: [], conversion_ids: [], provider, message: null, entries: [],
+    id,
+    goal: 'Lower refusals on layer 12',
+    model_id: 'source-a',
+    status: 'running',
+    steps: 0,
+    tokens: 0,
+    scratch_ids: [],
+    job_ids: [],
+    conversion_ids: [],
+    provider,
+    message: null,
+    entries: [],
   };
   const sessions = [];
   controller.respond('GET', SESSIONS, () => ({ json: sessions.map(({ entries, ...s }) => s) }));
@@ -123,7 +168,12 @@ test('Agent starts a session, follows it live, opens scratch edits and cancels i
       detail.tokens = 830;
       detail.entries = [
         { kind: 'assistant', text: 'I will trace layer 12 first.' },
-        { kind: 'tool_call', name: 'apply_edit', arguments: { layer: 12, method: 'rank_one' }, changes_state: true },
+        {
+          kind: 'tool_call',
+          name: 'apply_edit',
+          arguments: { layer: 12, method: 'rank_one' },
+          changes_state: true,
+        },
         { kind: 'tool_result', name: 'apply_edit', result: { id: 'rev-fixture-1' } },
       ];
       detail.scratch_ids = ['rev-fixture-1'];
@@ -138,7 +188,9 @@ test('Agent starts a session, follows it live, opens scratch edits and cancels i
 
   await controller.open(page, 'agent');
   await expect(page.getByRole('heading', { name: 'Agent', level: 1 })).toBeVisible();
-  await expect(page.getByRole('navigation', { name: 'Sections' }).getByRole('link', { name: 'Agent' })).toHaveAttribute('aria-current', 'page');
+  await expect(
+    page.getByRole('navigation', { name: 'Sections' }).getByRole('link', { name: 'Agent' }),
+  ).toHaveAttribute('aria-current', 'page');
   await expect(page.getByText('Provider: Anthropic, claude-fixture.')).toBeVisible();
   await page.getByRole('button', { name: 'Start session' }).click();
   await expect(page.getByRole('list', { name: 'Changes needed' })).toContainText('Enter a goal');
@@ -148,26 +200,32 @@ test('Agent starts a session, follows it live, opens scratch edits and cancels i
   await page.getByRole('combobox', { name: 'Target model', exact: true }).click();
   await page.getByRole('option', { name: /Fixture checkpoint/ }).click();
   await page.getByRole('button', { name: 'Start session' }).click();
-  await expect.poll(() => controller.requests('POST', SESSIONS).map((r) => r.body)).toEqual([
-    { goal: 'Lower refusals on layer 12', model_id: 'source-a' },
-  ]);
+  await expect
+    .poll(() => controller.requests('POST', SESSIONS).map((r) => r.body))
+    .toEqual([{ goal: 'Lower refusals on layer 12', model_id: 'source-a' }]);
   await expect(page).toHaveURL(new RegExp(`#/agent\\?session=${id}$`));
 
   const transcript = page.getByRole('region', { name: /^Session [0-9a-f]{8}$/ });
   await expect(transcript.getByText('Running', { exact: true })).toBeVisible();
-  await expect(transcript.getByText('I will trace layer 12 first.')).toBeVisible({ timeout: 10_000 });
+  await expect(transcript.getByText('I will trace layer 12 first.')).toBeVisible({
+    timeout: 10_000,
+  });
   await expect(transcript.getByText('Tool call: apply_edit')).toBeVisible();
   await expect(transcript.getByText('"method": "rank_one"')).toBeVisible();
   await expect(transcript.getByText('2 of 12 requests')).toBeVisible();
   const link = transcript.getByRole('link', { name: /Open revision rev-fixt/ });
   await expect(link).toHaveAttribute('href', '#/edits?rev=rev-fixture-1');
-  await expect(transcript.getByText(/Only an operator approves a publish request in Edits/)).toBeVisible();
+  await expect(
+    transcript.getByText(/Only an operator approves a publish request in Edits/),
+  ).toBeVisible();
   await shot(page, info, 'agent-running');
   await axe(page);
 
   await transcript.getByRole('button', { name: 'Cancel session' }).press('Enter');
   expect(controller.requests('POST', `${SESSIONS}/${id}/cancel`)).toHaveLength(0);
-  await expect(transcript.getByText('queued jobs continue. Cancel those jobs separately.', { exact: false })).toBeVisible();
+  await expect(
+    transcript.getByText('queued jobs continue. Cancel those jobs separately.', { exact: false }),
+  ).toBeVisible();
   await expect(transcript.getByRole('button', { name: 'Keep running' })).toBeFocused();
   await transcript.getByRole('button', { name: 'Confirm cancel' }).press('Enter');
   await expect(transcript.getByText('Cancelled', { exact: true })).toBeVisible();
@@ -182,39 +240,82 @@ test('Agent starts a session, follows it live, opens scratch edits and cancels i
   await expect(page).toHaveURL(/#\/edits\?rev=rev-fixture-1$/);
 });
 
-test('Agent tells the operator to configure the provider and shows a controller rejection', async ({ page, controller }, info) => {
-  controller.respond('POST', SESSIONS, { status: 409, json: { error: 'Set a provider and its API key in Settings' } });
+test('Agent tells the operator to configure the provider and shows a controller rejection', async ({
+  page,
+  controller,
+}, info) => {
+  controller.respond('POST', SESSIONS, {
+    status: 409,
+    json: { error: 'Set a provider and its API key in Settings' },
+  });
   await controller.open(page, 'agent');
-  await expect(page.getByRole('link', { name: 'Set the agent provider in Settings' })).toHaveAttribute('href', '#/settings');
+  await expect(
+    page.getByRole('link', { name: 'Set the agent provider in Settings' }),
+  ).toHaveAttribute('href', '#/settings');
   await expect(page.getByText('No agent sessions.')).toBeVisible();
-  await expect(page.getByText('The controller sends the goal and tool results to the hosted provider. Do not include secrets.')).toBeVisible();
+  await expect(
+    page.getByText(
+      'The controller sends the goal and tool results to the hosted provider. Do not include secrets.',
+    ),
+  ).toBeVisible();
   await page.getByLabel('Goal').fill('Find the refusal direction');
   await page.getByRole('combobox', { name: 'Target model', exact: true }).click();
   // GGUF targets are allowed for traces.
-  await page.getByRole('option', { name: /^Fixture GGUF\b/ }).first().click();
+  await page
+    .getByRole('option', { name: /^Fixture GGUF\b/ })
+    .first()
+    .click();
   await page.getByRole('button', { name: 'Start session' }).click();
-  await expect(page.getByRole('alert').filter({ hasText: 'Set a provider and its API key in Settings' })).toBeVisible();
-  expect(controller.requests('POST', SESSIONS).map((r) => r.body)).toEqual([{ goal: 'Find the refusal direction', model_id: 'gguf-a' }]);
+  await expect(
+    page.getByRole('alert').filter({ hasText: 'Set a provider and its API key in Settings' }),
+  ).toBeVisible();
+  expect(controller.requests('POST', SESSIONS).map((r) => r.body)).toEqual([
+    { goal: 'Find the refusal direction', model_id: 'gguf-a' },
+  ]);
   await shot(page, info, 'agent-empty');
   await axe(page);
 });
 
 const session = (n, over = {}) => ({
-  id: `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`, goal: `Goal ${n}`, model_id: 'source-a', status: 'completed', steps: 4, tokens: 900,
-  scratch_ids: [], job_ids: [], conversion_ids: [], provider, message: null, entries: [], ...over,
+  id: `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`,
+  goal: `Goal ${n}`,
+  model_id: 'source-a',
+  status: 'completed',
+  steps: 4,
+  tokens: 900,
+  scratch_ids: [],
+  job_ids: [],
+  conversion_ids: [],
+  provider,
+  message: null,
+  entries: [],
+  ...over,
 });
 function serveSessions(controller, rows) {
-  providerStore(controller, { provider: { ...provider, model: 'new-model', max_steps: 2 }, key_configured: true });
+  providerStore(controller, {
+    provider: { ...provider, model: 'new-model', max_steps: 2 },
+    key_configured: true,
+  });
   controller.respond('GET', SESSIONS, { json: rows.map(({ entries, ...s }) => s) });
   for (const row of rows) controller.respond('GET', `${SESSIONS}/${row.id}`, { json: row });
 }
 
-test('a session shows its own provider, limits, revisions, jobs, changes and failures', async ({ page, controller }, info) => {
+test('a session shows its own provider, limits, revisions, jobs, changes and failures', async ({
+  page,
+  controller,
+}, info) => {
   const row = session(1, {
-    status: 'cancelled', scratch_ids: ['rev-made-1'], job_ids: ['running-job', 'evaluation-result', 'job-that-left-the-list'],
+    status: 'cancelled',
+    scratch_ids: ['rev-made-1'],
+    job_ids: ['running-job', 'evaluation-result', 'job-that-left-the-list'],
     entries: [
       { kind: 'tool_call', name: 'rome_edit', arguments: { layer: 12 }, changes_state: true },
-      { kind: 'tool_result', name: 'rome_edit', result: { error: 'The worker is busy.' }, failed: true },
+      {
+        kind: 'tool_result',
+        name: 'rome_edit',
+        result: { error: 'The worker is busy.' },
+        failed: true,
+      },
       { kind: 'tool_call', name: 'get_job', arguments: { id: 'x' }, changes_state: false },
       { kind: 'tool_result', name: 'get_job', result: { log: 'x'.repeat(9000) }, failed: false },
     ],
@@ -226,7 +327,9 @@ test('a session shows its own provider, limits, revisions, jobs, changes and fai
   await expect(detail.getByText('4 of 12 requests, 900 of 100000 tokens')).toBeVisible();
   await expect(detail.getByText('Anthropic, claude-fixture')).toBeVisible();
   await expect(detail.getByRole('heading', { name: 'Revisions this session made' })).toBeVisible();
-  await expect(detail.getByText('1 job of this session is still active.', { exact: false })).toBeVisible();
+  await expect(
+    detail.getByText('1 job of this session is still active.', { exact: false }),
+  ).toBeVisible();
   await expect(detail.locator('a[href="#/jobs/running-job"]')).toBeVisible();
   await expect(detail.locator('a[href="#/jobs/job-that-left-the-list"]')).toBeVisible();
   const entries = detail.locator('.entries').getByRole('listitem');
@@ -235,23 +338,39 @@ test('a session shows its own provider, limits, revisions, jobs, changes and fai
   await expect(entries.nth(2)).not.toContainText('Changes state');
   await expect(entries.nth(3)).not.toContainText('Failed');
   await expect(entries.nth(3)).toContainText(/The first 4,000 of 9,0\d\d characters/);
-  await expect(entries.nth(3).getByRole('link', { name: 'Open the full session (JSON)' })).toHaveAttribute('href', `${SESSIONS}/${row.id}`);
+  await expect(
+    entries.nth(3).getByRole('link', { name: 'Open the full session (JSON)' }),
+  ).toHaveAttribute('href', `${SESSIONS}/${row.id}`);
   await axe(page);
   await shot(page, info, 'agent-ended');
-  expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(0);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth - innerWidth),
+  ).toBeLessThanOrEqual(0);
 });
 
-test('a record of an earlier release does not claim limits, revisions or jobs', async ({ page, controller }) => {
+test('a record of an earlier release does not claim limits, revisions or jobs', async ({
+  page,
+  controller,
+}) => {
   const { provider: _p, job_ids: _j, conversion_ids: _c, ...old } = session(1);
   serveSessions(controller, [old]);
   await controller.open(page, `agent?session=${old.id}`);
   const detail = page.getByRole('region', { name: /^Session [0-9a-f]{8}$/ });
-  await expect(detail.getByText('4 requests, 900 tokens. The record has no provider or limits.')).toBeVisible();
-  await expect(detail.getByRole('heading', { name: 'Revisions seen in this session' })).toBeVisible();
-  await expect(detail.getByText('The record of this session does not name its jobs.', { exact: false })).toBeVisible();
+  await expect(
+    detail.getByText('4 requests, 900 tokens. The record has no provider or limits.'),
+  ).toBeVisible();
+  await expect(
+    detail.getByRole('heading', { name: 'Revisions seen in this session' }),
+  ).toBeVisible();
+  await expect(
+    detail.getByText('The record of this session does not name its jobs.', { exact: false }),
+  ).toBeVisible();
 });
 
-test('focus and a status message follow a session that ends under an open choice', async ({ page, controller }) => {
+test('focus and a status message follow a session that ends under an open choice', async ({
+  page,
+  controller,
+}) => {
   const row = session(1, { status: 'running' });
   serveSessions(controller, [row]);
   await controller.open(page, `agent?session=${row.id}`);
@@ -263,12 +382,18 @@ test('focus and a status message follow a session that ends under an open choice
   await expect(detail.getByRole('heading', { level: 2 })).toBeFocused();
 });
 
-test('the session list reads older pages and a selection shows its detail', async ({ page, controller }) => {
+test('the session list reads older pages and a selection shows its detail', async ({
+  page,
+  controller,
+}) => {
   const rows = Array.from({ length: 6 }, (_, i) => session(6 - i));
   serveSessions(controller, rows);
   const list = rows.map(({ entries, ...s }) => s);
-  controller.respond('GET', SESSIONS, ({ search }) => new URLSearchParams(search).get('cursor') === rows[3].id
-    ? { json: list.slice(4) } : { json: list.slice(0, 4), headers: { 'Brewery-Next-Cursor': rows[3].id } });
+  controller.respond('GET', SESSIONS, ({ search }) =>
+    new URLSearchParams(search).get('cursor') === rows[3].id
+      ? { json: list.slice(4) }
+      : { json: list.slice(0, 4), headers: { 'Brewery-Next-Cursor': rows[3].id } },
+  );
   await controller.open(page, 'agent');
   const panel = page.getByRole('region', { name: 'Sessions' });
   await expect(panel.getByRole('listitem')).toHaveCount(4);
@@ -278,11 +403,15 @@ test('the session list reads older pages and a selection shows its detail', asyn
   await expect(panel.getByRole('status')).toBeFocused();
   // The next poll reads the first page only. The older rows stay.
   const reads = controller.requests('GET', SESSIONS).length;
-  await expect.poll(() => controller.requests('GET', SESSIONS).length, { timeout: 8000 }).toBeGreaterThan(reads);
+  await expect
+    .poll(() => controller.requests('GET', SESSIONS).length, { timeout: 8000 })
+    .toBeGreaterThan(reads);
   await expect(panel.getByRole('listitem')).toHaveCount(6);
   const link = panel.getByRole('link', { name: /Goal 2/ });
   await link.click();
-  const heading = page.getByRole('region', { name: /^Session [0-9a-f]{8}$/ }).getByRole('heading', { level: 2 });
+  const heading = page
+    .getByRole('region', { name: /^Session [0-9a-f]{8}$/ })
+    .getByRole('heading', { level: 2 });
   if (page.viewportSize().width < 960) {
     await expect(heading).toBeInViewport();
     await expect(heading).toBeFocused();

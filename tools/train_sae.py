@@ -19,13 +19,22 @@ LR = 0.003
 
 
 def fit(train, heldout, *, features, k, steps):
-    if any(x.device.type != "cpu" or x.dtype != torch.float32 or x.ndim != 2
-           or not torch.isfinite(x).all() or not 2 <= len(x) <= 16384
-           for x in (train, heldout)):
+    if any(
+        x.device.type != "cpu"
+        or x.dtype != torch.float32
+        or x.ndim != 2
+        or not torch.isfinite(x).all()
+        or not 2 <= len(x) <= 16384
+        for x in (train, heldout)
+    ):
         raise ValueError("Expect separate, finite CPU F32 row matrices with 2 to 16384 rows each")
     width = train.shape[1]
-    if (width != heldout.shape[1] or not 1 <= width <= 4096
-            or not 1 <= k <= features <= 4096 or not 1 <= steps <= 10000):
+    if (
+        width != heldout.shape[1]
+        or not 1 <= width <= 4096
+        or not 1 <= k <= features <= 4096
+        or not 1 <= steps <= 10000
+    ):
         raise ValueError("Invalid SAE dimensions, TopK, or training step count")
     rng = torch.Generator().manual_seed(SEED)
     mean = train.mean(dim=0)
@@ -58,7 +67,7 @@ def fit(train, heldout, *, features, k, steps):
             decoder.copy_(torch.nn.functional.normalize(decoder, dim=1))
 
     with torch.no_grad():
-        mse_sum = l0_sum = 0.
+        mse_sum = l0_sum = 0.0
         for x in heldout.split(BATCH):
             a = active(x)
             r = (a @ decoder + b_dec) / scale
@@ -68,16 +77,25 @@ def fit(train, heldout, *, features, k, steps):
         for x in train.split(BATCH):
             seen |= active(x).gt(0).any(dim=0)
         mse = mse_sum / heldout.numel()
-        metrics = {"mse": mse, "explained_variance": 1 - mse / variance,
-                   "l0": l0_sum / len(heldout), "dead_features": int((~seen).count_nonzero())}
-        return ({name: value.detach().contiguous() for name, value in params.items()},
-                {"scale": scale, "subtract_decoder_bias": True}, metrics)
+        metrics = {
+            "mse": mse,
+            "explained_variance": 1 - mse / variance,
+            "l0": l0_sum / len(heldout),
+            "dead_features": int((~seen).count_nonzero()),
+        }
+        return (
+            {name: value.detach().contiguous() for name, value in params.items()},
+            {"scale": scale, "subtract_decoder_bias": True},
+            metrics,
+        )
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("dataset", type=Path, help="SafeTensors with separate F32 'train' and 'heldout' tensors")
-    p.add_argument("binding", type=Path, help="JSON with name, model_id, model_sha256, layer, role, provenance.corpus")
+    p.add_argument(
+        "binding", type=Path, help="JSON with name, model_id, model_sha256, layer, role, provenance.corpus"
+    )
     p.add_argument("output", type=Path, help="New artifact directory")
     p.add_argument("--features", type=int, default=1024)
     p.add_argument("--k", type=int, default=48)
@@ -90,20 +108,37 @@ def main():
         p.error("Training data or binding exceeds the tool limit")
     torch.set_num_threads(4)
     tensors = load_file(args.dataset, device="cpu")
-    weights, norm, metrics = fit(tensors["train"], tensors["heldout"], features=args.features,
-                                  k=args.k, steps=args.steps)
+    weights, norm, metrics = fit(
+        tensors["train"], tensors["heldout"], features=args.features, k=args.k, steps=args.steps
+    )
     print(json.dumps(metrics, allow_nan=False), flush=True)
     if metrics["explained_variance"] < args.target:
         p.error("Held-out reconstruction target was not met; no artifact was written")
     metadata = json.loads(args.binding.read_text())
     with args.dataset.open("rb") as stream:
         dataset_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
-    metadata.update(schema_version=1, d_in=tensors["train"].shape[1], d_sae=args.features,
-                    activation={"kind":"top_k", "k":args.k}, normalization=norm)
-    metadata["provenance"].update(method="cpu-top-k", tool="tools/train_sae.py", torch=TORCH,
-                                  seed=SEED, steps=args.steps, optimizer="Adam", lr=LR, batch=BATCH,
-                                  dataset_sha256=dataset_sha256, train_rows=len(tensors["train"]),
-                                  heldout_rows=len(tensors["heldout"]), target=args.target, metrics=metrics)
+    metadata.update(
+        schema_version=1,
+        d_in=tensors["train"].shape[1],
+        d_sae=args.features,
+        activation={"kind": "top_k", "k": args.k},
+        normalization=norm,
+    )
+    metadata["provenance"].update(
+        method="cpu-top-k",
+        tool="tools/train_sae.py",
+        torch=TORCH,
+        seed=SEED,
+        steps=args.steps,
+        optimizer="Adam",
+        lr=LR,
+        batch=BATCH,
+        dataset_sha256=dataset_sha256,
+        train_rows=len(tensors["train"]),
+        heldout_rows=len(tensors["heldout"]),
+        target=args.target,
+        metrics=metrics,
+    )
     with new_directory(args.output) as stage:
         save_file(weights, stage / "sae.safetensors")
         (stage / "metadata.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")

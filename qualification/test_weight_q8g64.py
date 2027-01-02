@@ -1,4 +1,5 @@
 """Fixed-scale patches checked against an independent, small C F32 decoder."""
+
 import ctypes
 import os
 from pathlib import Path
@@ -34,8 +35,12 @@ void decode(const uint8_t *data, float *values) {
 
 
 def fixture():
-    return (bytes(range(128)) + struct.pack("<4e", 1, -32, 0.5, -2)
-            + bytes(reversed(range(128))) + struct.pack("<4e", 0.25, 4, 0.125, -6))
+    return (
+        bytes(range(128))
+        + struct.pack("<4e", 1, -32, 0.5, -2)
+        + bytes(reversed(range(128)))
+        + struct.pack("<4e", 0.25, 4, 0.125, -6)
+    )
 
 
 class FixedScale(unittest.TestCase):
@@ -43,13 +48,14 @@ class FixedScale(unittest.TestCase):
         data = bytearray(fixture())
         original = bytes(data)
         cell = read_cell(data, 2, 128, 0, 67)
-        self.assertEqual((cell.offset, cell.code, cell.scale, cell.bias, cell.value),
-                         (67, 67, 0.5, -2, 31.5))
+        self.assertEqual((cell.offset, cell.code, cell.scale, cell.bias, cell.value), (67, 67, 0.5, -2, 31.5))
         choices = candidates(data, 2, 128, 0, 67)
         self.assertEqual(len(choices), 255)
         self.assertEqual([choice.new_code for choice in choices], [i for i in range(256) if i != 67])
         self.assertEqual((choices[0].after, choices[-1].after), (-2, 125.5))
-        self.assertTrue(all(choice.before == cell.value and choice.offset == cell.offset for choice in choices))
+        self.assertTrue(
+            all(choice.before == cell.value and choice.offset == cell.offset for choice in choices)
+        )
         self.assertEqual(bytes(data), original)
         struct.pack_into("<ee", data, 132, 0, -2)
         self.assertEqual(read_cell(data, 2, 128, 0, 67).value, -2)
@@ -85,12 +91,40 @@ class FixedScale(unittest.TestCase):
     def test_against_c_decoder_and_preserves_every_other_byte_and_value(self):
         with tempfile.TemporaryDirectory(prefix="q8g64-oracle-") as directory:
             library = Path(directory) / "decoder.so"
-            subprocess.run([
-                "resource-queue", "run", "--resource", "build", "--flock", "build",
-                "--holder", "brewery-q8g64-oracle", "--wait", "20", "--max-hold", "30",
-                "--", "cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-shared",
-                "-fPIC", "-x", "c", "-", "-lm", "-o", str(library),
-            ], input=ORACLE, text=True, check=True, timeout=40)
+            subprocess.run(
+                [
+                    "resource-queue",
+                    "run",
+                    "--resource",
+                    "build",
+                    "--flock",
+                    "build",
+                    "--holder",
+                    "brewery-q8g64-oracle",
+                    "--wait",
+                    "20",
+                    "--max-hold",
+                    "30",
+                    "--",
+                    "cc",
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-shared",
+                    "-fPIC",
+                    "-x",
+                    "c",
+                    "-",
+                    "-lm",
+                    "-o",
+                    str(library),
+                ],
+                input=ORACLE,
+                text=True,
+                check=True,
+                timeout=40,
+            )
             decode = ctypes.CDLL(str(library)).decode
             decode.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_float)]
             decode.restype = None
@@ -106,7 +140,6 @@ class FixedScale(unittest.TestCase):
             self.assertEqual(result.offset, 136 + 67)
             self.assertEqual((old[index], new[index]), (1.5, 1.75))
             self.assertEqual((result.before, result.after), (old[index], new[index]))
-            self.assertEqual(bytes(old)[:4*index], bytes(new)[:4*index])
-            self.assertEqual(bytes(old)[4*(index+1):], bytes(new)[4*(index+1):])
-            self.assertEqual([i for i, (a, b) in enumerate(zip(data, edited)) if a != b],
-                             [result.offset])
+            self.assertEqual(bytes(old)[: 4 * index], bytes(new)[: 4 * index])
+            self.assertEqual(bytes(old)[4 * (index + 1) :], bytes(new)[4 * (index + 1) :])
+            self.assertEqual([i for i, (a, b) in enumerate(zip(data, edited)) if a != b], [result.offset])

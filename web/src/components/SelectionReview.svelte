@@ -42,7 +42,7 @@
 {#if missing.length}
   <!-- Replace the activation target when the IDs change. An in-progress press
        on the old target cannot acknowledge the newly rendered omissions. -->
-  {#each [missing] as shown (ids)}
+  {#each [{ shown: missing, key: ids }] as { shown, key } (key)}
     <div class="note warn stack">
       <div role="alert">
         <p>These selections are no longer available:</p>

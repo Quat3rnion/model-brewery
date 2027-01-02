@@ -22,10 +22,18 @@ export interface PathState {
 export const MAX_ITEMS = 200;
 export const DEBOUNCE_MS = 180;
 
-export const IDLE: PathState = { status: 'idle', host: '', prefix: '', items: [], truncated: false, message: null };
+export const IDLE: PathState = {
+  status: 'idle',
+  host: '',
+  prefix: '',
+  items: [],
+  truncated: false,
+  message: null,
+};
 
 export function parseSuggestions(data: unknown): { items: PathItem[]; truncated: boolean } | null {
-  if (!data || typeof data !== 'object' || !Array.isArray((data as { items?: unknown }).items)) return null;
+  if (!data || typeof data !== 'object' || !Array.isArray((data as { items?: unknown }).items))
+    return null;
   const raw = (data as { items: unknown[] }).items;
   const seen = new Set<string>();
   const items: PathItem[] = [];
@@ -37,7 +45,8 @@ export function parseSuggestions(data: unknown): { items: PathItem[]; truncated:
     }
     if (!x || typeof x !== 'object') continue;
     const { path, kind } = x as { path?: unknown; kind?: unknown };
-    if (typeof path !== 'string' || !path.startsWith('/') || path.length > 4096 || seen.has(path)) continue;
+    if (typeof path !== 'string' || !path.startsWith('/') || path.length > 4096 || seen.has(path))
+      continue;
     if (kind !== 'file' && kind !== 'directory') continue;
     seen.add(path);
     items.push({ path, kind });
@@ -83,11 +92,23 @@ export class PathSuggester {
     this.cancel();
     const prefix = prefixFor(text);
     if (!host || prefix === null) {
-      this.#set({ ...IDLE, host, prefix: text, message: host ? 'Suggestions need an absolute path that starts with /.' : null });
+      this.#set({
+        ...IDLE,
+        host,
+        prefix: text,
+        message: host ? 'Suggestions need an absolute path that starts with /.' : null,
+      });
       return;
     }
     const seq = ++this.#seq;
-    this.#set({ status: 'loading', host, prefix, items: this.state.host === host ? this.state.items : [], truncated: false, message: null });
+    this.#set({
+      status: 'loading',
+      host,
+      prefix,
+      items: this.state.host === host ? this.state.items : [],
+      truncated: false,
+      message: null,
+    });
     this.#timer = setTimeout(() => void this.#run(seq, host, prefix), this.delay);
   }
 
@@ -99,8 +120,23 @@ export class PathSuggester {
       const data = await this.fetcher(host, prefix, ctrl.signal);
       if (seq !== this.#seq) return;
       const parsed = parseSuggestions(data);
-      if (!parsed) this.#set({ ...IDLE, status: 'error', host, prefix, message: 'The controller sent suggestions in an unknown shape.' });
-      else this.#set({ status: 'ready', host, prefix, items: parsed.items, truncated: parsed.truncated, message: null });
+      if (!parsed)
+        this.#set({
+          ...IDLE,
+          status: 'error',
+          host,
+          prefix,
+          message: 'The controller sent suggestions in an unknown shape.',
+        });
+      else
+        this.#set({
+          status: 'ready',
+          host,
+          prefix,
+          items: parsed.items,
+          truncated: parsed.truncated,
+          message: null,
+        });
     } catch (e) {
       if (seq !== this.#seq || ctrl.signal.aborted) return;
       const unavailable = e instanceof ApiError && (e.status === 404 || e.status === 405);
@@ -109,7 +145,9 @@ export class PathSuggester {
         status: unavailable ? 'unavailable' : 'error',
         host,
         prefix,
-        message: unavailable ? 'Path suggestions are not available from this controller.' : `No suggestions: ${errorText(e)}`,
+        message: unavailable
+          ? 'Path suggestions are not available from this controller.'
+          : `No suggestions: ${errorText(e)}`,
       });
     } finally {
       if (this.#ctrl === ctrl) this.#ctrl = null;

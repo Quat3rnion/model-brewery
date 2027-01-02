@@ -254,7 +254,10 @@ const finiteNumber = (v: unknown): number | null =>
 
 export function cacheBlocker(
   session:
-    | Pick<wire.LiveSessionRecord, 'self_edit_allowed' | 'prompt_cache_mode' | 'cache_blocking_reason'>
+    | Pick<
+        wire.LiveSessionRecord,
+        'self_edit_allowed' | 'prompt_cache_mode' | 'cache_blocking_reason'
+      >
     | null
     | undefined,
 ): string | null {
@@ -265,14 +268,20 @@ export function cacheBlocker(
   return `Prefix caching is not explicitly disabled (HALOGEN_PROMPT_CACHE=${mode}); restart with HALOGEN_PROMPT_CACHE=0 or launch isolated mode for self-editing and graded validation.`;
 }
 
-function validateMatcher(raw: unknown, prefix: string): { matcher: LiveMatcher | null; errors: string[] } {
+function validateMatcher(
+  raw: unknown,
+  prefix: string,
+): { matcher: LiveMatcher | null; errors: string[] } {
   if (!isRecord(raw) || typeof raw.kind !== 'string') {
     return { matcher: null, errors: [`${prefix}: matcher must be an object with a kind field.`] };
   }
   const caseInsensitive = raw.case_insensitive === true;
   if (raw.kind === 'contains_any' || raw.kind === 'contains_all' || raw.kind === 'forbid_any') {
     if (!Array.isArray(raw.values) || raw.values.length === 0) {
-      return { matcher: null, errors: [`${prefix}: ${raw.kind} requires a non-empty values array.`] };
+      return {
+        matcher: null,
+        errors: [`${prefix}: ${raw.kind} requires a non-empty values array.`],
+      };
     }
     if (!raw.values.every((v) => typeof v === 'string' && v.length > 0)) {
       return { matcher: null, errors: [`${prefix}: matcher values must be non-empty strings.`] };
@@ -363,7 +372,10 @@ export function parseCaseList(
     }
     let forbidAny: string[] | undefined;
     if (item.forbid_any !== undefined) {
-      if (!Array.isArray(item.forbid_any) || !item.forbid_any.every((v) => typeof v === 'string' && v.length > 0)) {
+      if (
+        !Array.isArray(item.forbid_any) ||
+        !item.forbid_any.every((v) => typeof v === 'string' && v.length > 0)
+      ) {
         errors.push(`${prefix}: forbid_any must be an array of non-empty strings.`);
       } else if (item.forbid_any.length > 0) {
         forbidAny = item.forbid_any as string[];
@@ -371,7 +383,15 @@ export function parseCaseList(
     }
     const matched = validateMatcher(item.matcher, prefix);
     errors.push(...matched.errors);
-    if (id && prompt && typeof maxTokens === 'number' && Number.isInteger(maxTokens) && maxTokens > 0 && matched.matcher && (!item.forbid_any || Array.isArray(item.forbid_any))) {
+    if (
+      id &&
+      prompt &&
+      typeof maxTokens === 'number' &&
+      Number.isInteger(maxTokens) &&
+      maxTokens > 0 &&
+      matched.matcher &&
+      (!item.forbid_any || Array.isArray(item.forbid_any))
+    ) {
       cases.push({
         id,
         prompt: item.prompt as string,
@@ -414,7 +434,9 @@ export function validateRegisteredBattery(input: {
   const errors: string[] = [];
   const setName = input.setName.trim();
   if (!SET_NAME_RE.test(setName)) {
-    errors.push('set_name must be 1-64 characters using letters, digits, dot, underscore, or hyphen.');
+    errors.push(
+      'set_name must be 1-64 characters using letters, digits, dot, underscore, or hyphen.',
+    );
   }
   if (input.goalDirection !== 'decrease_positive' && input.goalDirection !== 'increase_positive') {
     errors.push('goal_direction must be decrease_positive or increase_positive.');
@@ -462,7 +484,10 @@ export function randomControlsError(raw: string | number): string | null {
   return null;
 }
 
-export function exportPathProblem(outputPath: string, sourceCheckpointPath?: string): string | null {
+export function exportPathProblem(
+  outputPath: string,
+  sourceCheckpointPath?: string,
+): string | null {
   const clean = outputPath.trim();
   if (!clean) return 'Enter a new output path for the exported checkpoint.';
   if (clean.includes('\0')) return 'Output path must not contain NUL bytes.';
@@ -664,11 +689,12 @@ export function extractScorecard(
     ? raw.reasons.filter((r): r is string => typeof r === 'string')
     : [];
   const snapshotId = typeof raw.snapshot_id === 'string' ? raw.snapshot_id : null;
-  const rawControls = Array.isArray(run?.random_controls) && run.random_controls.length
-    ? run.random_controls
-    : Array.isArray(raw.control_runs)
-      ? raw.control_runs
-      : [];
+  const rawControls =
+    Array.isArray(run?.random_controls) && run.random_controls.length
+      ? run.random_controls
+      : Array.isArray(raw.control_runs)
+        ? raw.control_runs
+        : [];
   const controlRuns = rawControls
     .filter(isRecord)
     .filter((entry) => {

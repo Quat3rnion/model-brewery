@@ -18,8 +18,13 @@ class Install(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "XDG_CONFIG_HOME"} | {"HOME": str(home)}
 
         def run(*args):
-            return subprocess.run([sys.executable, "-B", str(SCRIPT), *args], env=env,
-                                  capture_output=True, text=True, timeout=30)
+            return subprocess.run(
+                [sys.executable, "-B", str(SCRIPT), *args],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
 
         self.assertIn("MISSING", run("check").stdout)
         self.assertEqual(run("install").returncode, 0)
@@ -43,17 +48,20 @@ class Install(unittest.TestCase):
         self.assertEqual(gateway.read_text(), "local change")
         self.assertEqual(run("install", "--force").returncode, 0)
         self.assertEqual(run("check").returncode, 0)
-        self.assertEqual([p.read_text() for p in gateway.parent.glob("Caddyfile.before-*")],
-                         ["local change"])
+        self.assertEqual([p.read_text() for p in gateway.parent.glob("Caddyfile.before-*")], ["local change"])
 
     def test_check_names_a_bridge_that_will_refuse_the_controller(self):
         def unit(argv, environment=""):
-            return {"Environment": environment,
-                    "ExecStart": f"{{ path=/x ; argv[]={argv} ; ignore_errors=no ; pid=1 }}"}
+            return {
+                "Environment": environment,
+                "ExecStart": f"{{ path=/x ; argv[]={argv} ; ignore_errors=no ; pid=1 }}",
+            }
 
         controller = unit("/usr/bin/flock --no-fork /l /r/new/bin/brewery", "A=1 BREWERY_DATA=/data")
-        good = unit("/usr/bin/python3 s.py serve --exe /r/new/bin/brewery --exe /r/old/bin/brewery --data-dir /data",
-                    "BREWERY_DATA=/default")
+        good = unit(
+            "/usr/bin/python3 s.py serve --exe /r/new/bin/brewery --exe /r/old/bin/brewery --data-dir /data",
+            "BREWERY_DATA=/default",
+        )
         self.assertEqual(list(bridge_problems(good, controller)), [])
         bare = unit("/usr/bin/python3 s.py serve --exe /r/old/bin/brewery", "BREWERY_DATA=/default")
         self.assertEqual(len(list(bridge_problems(bare, controller))), 2)

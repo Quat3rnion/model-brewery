@@ -1,4 +1,5 @@
 """Use the documented Halogen completions route in the private network."""
+
 import hashlib
 import http.client
 import json
@@ -37,9 +38,11 @@ def frontend():
             args = (entry / "cmdline").read_bytes().split(b"\0")
             if b"/halogen/tools/serve_api.py" not in args:
                 continue
-            for key, val in ((b"--engine", b"127.0.0.1:28730"),
-                             (b"--tokenizer", str(TOKENIZER).encode()),
-                             (b"--port", str(PORT).encode())):
+            for key, val in (
+                (b"--engine", b"127.0.0.1:28730"),
+                (b"--tokenizer", str(TOKENIZER).encode()),
+                (b"--port", str(PORT).encode()),
+            ):
                 if args.count(key) != 1 or args[args.index(key) + 1] != val:
                     break
             else:
@@ -72,9 +75,21 @@ def frontend():
 def request(prompt, max_tokens):
     connection = http.client.HTTPConnection("::1", PORT, timeout=120)
     try:
-        connection.request("POST", "/v1/completions", headers={"Content-Type": "application/json"},
-                           body=json.dumps({"prompt": prompt, "model": "brewery-hgn", "n": 1,
-                                            "stream": False, "temperature": 0, "max_tokens": max_tokens}))
+        connection.request(
+            "POST",
+            "/v1/completions",
+            headers={"Content-Type": "application/json"},
+            body=json.dumps(
+                {
+                    "prompt": prompt,
+                    "model": "brewery-hgn",
+                    "n": 1,
+                    "stream": False,
+                    "temperature": 0,
+                    "max_tokens": max_tokens,
+                }
+            ),
+        )
         response = connection.getresponse()
         data = response.read(262145)
         if response.status != 200 or len(data) > 262144:
@@ -85,7 +100,11 @@ def request(prompt, max_tokens):
             raise ValueError("isolated completion did not match requested model")
         choice = choices[0]
         text = choice["text"]
-        if choice["finish_reason"] not in ("stop", "length") or not isinstance(text, str) or len(text.encode()) > 65536:
+        if (
+            choice["finish_reason"] not in ("stop", "length")
+            or not isinstance(text, str)
+            or len(text.encode()) > 65536
+        ):
             raise ValueError("invalid isolated completion")
         return text
     finally:

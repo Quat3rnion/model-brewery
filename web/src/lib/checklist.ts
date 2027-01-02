@@ -4,9 +4,13 @@ import { SvelteMap } from 'svelte/reactivity';
 export class Checklist {
   #picked = new SvelteMap<string, string>();
 
-  get ids(): string[] { return [...this.#picked.keys()]; }
+  get ids(): string[] {
+    return [...this.#picked.keys()];
+  }
 
-  has(id: string): boolean { return this.#picked.has(id); }
+  has(id: string): boolean {
+    return this.#picked.has(id);
+  }
 
   set(id: string, label: string, checked: boolean) {
     if (checked) this.#picked.set(id, label);
@@ -14,8 +18,8 @@ export class Checklist {
   }
 
   missing(available: readonly { id: string }[]): { id: string; label: string }[] {
-    const ids = new Set(available.map(item => item.id));
-    return [...this.#picked].flatMap(([id, label]) => ids.has(id) ? [] : [{ id, label }]);
+    const ids = new Set(available.map((item) => item.id));
+    return [...this.#picked].flatMap(([id, label]) => (ids.has(id) ? [] : [{ id, label }]));
   }
 
   remove(items: readonly { id: string }[]) {

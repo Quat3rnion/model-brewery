@@ -34,7 +34,8 @@ def pytorch():
     # state_dict() is an OrderedDict with a _metadata attribute (BUILD).
     torch.save(model.state_dict(), OUT / "state_dict.pt")
     special = collections.OrderedDict(
-        e5m2=torch.tensor([float("inf"), float("-inf"), 1.5]).to(torch.float8_e5m2))
+        e5m2=torch.tensor([float("inf"), float("-inf"), 1.5]).to(torch.float8_e5m2)
+    )
     special._metadata = collections.OrderedDict(version=1, large=2**40)  # LONG1
     torch.save(special, OUT / "special.pt")
 
@@ -58,17 +59,24 @@ def onnx_file():
     # A proto3 writer may pack repeated scalars that onnx.proto (proto2) does
     # not mark packed. Build such a TensorProto with the real serializer.
     from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
-    file = descriptor_pb2.FileDescriptorProto(name="packed.proto", syntax="proto3",
-                                              package="packed")
-    for name, fields in (("Tensor", [("dims", 1, "INT64", True), ("data_type", 2, "INT32", False),
-                                     ("name", 8, "STRING", False), ("raw_data", 9, "BYTES", False)]),
-                         ("Graph", [("initializer", 5, ".packed.Tensor", True)]),
-                         ("Model", [("ir_version", 1, "INT64", False),
-                                    ("graph", 7, ".packed.Graph", False)])):
+
+    file = descriptor_pb2.FileDescriptorProto(name="packed.proto", syntax="proto3", package="packed")
+    for name, fields in (
+        (
+            "Tensor",
+            [
+                ("dims", 1, "INT64", True),
+                ("data_type", 2, "INT32", False),
+                ("name", 8, "STRING", False),
+                ("raw_data", 9, "BYTES", False),
+            ],
+        ),
+        ("Graph", [("initializer", 5, ".packed.Tensor", True)]),
+        ("Model", [("ir_version", 1, "INT64", False), ("graph", 7, ".packed.Graph", False)]),
+    ):
         message = file.message_type.add(name=name)
         for field, number, kind, repeated in fields:
-            item = message.field.add(name=field, number=number,
-                                     label=3 if repeated else 1)
+            item = message.field.add(name=field, number=number, label=3 if repeated else 1)
             if kind.startswith("."):
                 item.type, item.type_name = item.TYPE_MESSAGE, kind
             else:
@@ -77,8 +85,7 @@ def onnx_file():
     pool.Add(file)
     model = message_factory.GetMessageClass(pool.FindMessageTypeByName("packed.Model"))()
     model.ir_version = 10
-    model.graph.initializer.add(dims=[2, 2], data_type=1, name="packed_dims",
-                                raw_data=WEIGHT.tobytes())
+    model.graph.initializer.add(dims=[2, 2], data_type=1, name="packed_dims", raw_data=WEIGHT.tobytes())
     (OUT / "packed_dims.onnx").write_bytes(model.SerializeToString())
 
 
@@ -96,8 +103,12 @@ def others():
     model = keras.Sequential([keras.layers.Input((2,)), keras.layers.Dense(2, name="dense")])
     model.layers[0].set_weights([WEIGHT, np.array([0.5, -0.5], dtype=np.float32)])
     model.save(OUT / "model.keras")
-    tf.raw_ops.SaveV2(prefix=str(OUT / "bundle"), tensor_names=["weight"],
-                      shape_and_slices=[""], tensors=[tf.constant(WEIGHT)])
+    tf.raw_ops.SaveV2(
+        prefix=str(OUT / "bundle"),
+        tensor_names=["weight"],
+        shape_and_slices=[""],
+        tensors=[tf.constant(WEIGHT)],
+    )
 
 
 pytorch()

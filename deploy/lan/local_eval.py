@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Stage a catalog-only local-eval worker at a new private path; do not publish it."""
+
 import argparse
 import json
 import os
@@ -15,8 +16,20 @@ SUITES = {
     "tool-eval-bench": ("3.0.0", "tool-eval-safe-v1", "tool_eval_bench"),
 }
 HOST = "local-eval"
-DISABLED = ("baseline", "benchmark", "cache_cleanup", "compare", "convert", "evaluate",
-            "generate", "inspect", "plan", "transfer", "transfer_preview", "verify")
+DISABLED = (
+    "baseline",
+    "benchmark",
+    "cache_cleanup",
+    "compare",
+    "convert",
+    "evaluate",
+    "generate",
+    "inspect",
+    "plan",
+    "transfer",
+    "transfer_preview",
+    "verify",
+)
 
 
 def verify_venv(root):
@@ -30,13 +43,22 @@ for name, (pin, module) in json.loads(sys.argv[1]).items():
         raise SystemExit('wrong version of ' + name)
     importlib.import_module(module)
 """
-    subprocess.run([python, "-EBs", "-c", code, json.dumps(requirements)], check=True, timeout=10,
-                   env={"PATH": "/usr/bin", "LC_ALL": "C.UTF-8"})
+    subprocess.run(
+        [python, "-EBs", "-c", code, json.dumps(requirements)],
+        check=True,
+        timeout=10,
+        env={"PATH": "/usr/bin", "LC_ALL": "C.UTF-8"},
+    )
     for suite in SUITES:
         # Verify CLI startup only: no endpoint options and no requests.
-        subprocess.run([python, "-EBs", root / "bin" / suite, "--help"], check=True, timeout=10,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       env={"PATH": "/usr/bin", "LC_ALL": "C.UTF-8"})
+        subprocess.run(
+            [python, "-EBs", root / "bin" / suite, "--help"],
+            check=True,
+            timeout=10,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/bin", "LC_ALL": "C.UTF-8"},
+        )
 
 
 def write_json(path, value):
@@ -78,33 +100,41 @@ def stage(root, release, venv, base_dispatch, port):
             script = root / name
             shutil.copyfile(REPO / "benchmarks" / name, script)
             wrapper = binary / name
-            wrapper.write_text("#!/bin/sh\nexec " + " ".join(map(shlex.quote,
-                [str(runtime / "bin/python"), "-EBs", str(script)])) + "\n")
+            wrapper.write_text(
+                "#!/bin/sh\nexec "
+                + " ".join(map(shlex.quote, [str(runtime / "bin/python"), "-EBs", str(script)]))
+                + "\n"
+            )
             wrapper.chmod(0o700)
             adapters[name] = {"executable": str(wrapper), "version": version, "protocol": protocol}
         shutil.copyfile(REPO / "benchmarks/_adapter.py", root / "_adapter.py")
         write_json(root / "catalog.json", {"adapters": adapters})
-        write_json(root / "worker.json", {
-            "root": str(root / "worker"),
-            "source_roots": [],
-            "engine": str(binary / "brewery-engine"),
-            "managed_settings": {
-                "catalog": str(root / "catalog.json"),
-                "allowed_ports": [port],
-                "baseline_allowed": False,
-                "evaluation_allowed": False,
+        write_json(
+            root / "worker.json",
+            {
+                "root": str(root / "worker"),
+                "source_roots": [],
+                "engine": str(binary / "brewery-engine"),
+                "managed_settings": {
+                    "catalog": str(root / "catalog.json"),
+                    "allowed_ports": [port],
+                    "baseline_allowed": False,
+                    "evaluation_allowed": False,
+                },
+                "engine_env": {
+                    "BREWERY_CPU_THREADS": "4",
+                    "BREWERY_ALLOW_GPU_LOAD": "0",
+                    "CUDA_VISIBLE_DEVICES": "",
+                    "HIP_VISIBLE_DEVICES": "",
+                    "ROCR_VISIBLE_DEVICES": "",
+                },
             },
-            "engine_env": {
-                "BREWERY_CPU_THREADS": "4",
-                "BREWERY_ALLOW_GPU_LOAD": "0",
-                "CUDA_VISIBLE_DEVICES": "",
-                "HIP_VISIBLE_DEVICES": "",
-                "ROCR_VISIBLE_DEVICES": "",
-            },
-        })
+        )
         dispatch["hosts"][HOST] = {
-            "local": True, "worker": str(binary / "brewery-worker"),
-            "config": str(root / "worker.json"), "managed_settings": True,
+            "local": True,
+            "worker": str(binary / "brewery-worker"),
+            "config": str(root / "worker.json"),
+            "managed_settings": True,
             "capabilities": dict.fromkeys(DISABLED, False),
         }
         write_json(root / "dispatch.proposed.json", dispatch)

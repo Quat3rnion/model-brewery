@@ -18,18 +18,30 @@ I, O = 128, 256
 MARKERS = {"mcg": 0xCBAC1FED, "mul1": 0x83DCD12D}
 CASES = ((3, "3inst"), (8, "mcg"), (1, "mul1"), (1.5, "mul1"), (2.5, "mul1"), (3.5, "mul1"))
 GOLDENS = {
-    (3, "3inst"): ("ad7eb4661b17e6e25e5455294479b0acfd9a62725eca78a146d6f99a9f80607c",
-                  "eebc06f49002dabfcd390603b7c31e85f61166b04594023b0a26b862870d2ed0"),
-    (8, "mcg"): ("7ee5f07c2158e88f639e5a7dfb37bb51bb98397724fd2e88f8ab14be94cb9ed3",
-                 "b958e5dcae8a7ab1b0b6b4192973e9637dbe33c46e42e0cb31dc9e8da0fb43c8"),
-    (1, "mul1"): ("e4d88090af7690e1b776529853a1a73ec9be568db8f8e6733bce7a51709e3cd6",
-                  "b32f0beb469b3099fc0a52df77503df34eccf5b74877dc328e53bf21d9c52563"),
-    (1.5, "mul1"): ("20f1547e7040f662dced7ae2b02f54f78aee0404eb9ee669052ed994191a0885",
-                    "f444198520fe9b766ae986cfa3f4f1a67dcd03b6fdea3f7aa0e2930efbafcd88"),
-    (2.5, "mul1"): ("7655ccbade36442ce1a153f5597ca09611353f9f6a319065af0da4a8c43c3ce8",
-                    "06e0ab7d5993e10992461543df278033cd9009be510978e48fbf8323bda9fb36"),
-    (3.5, "mul1"): ("1ffe79c661650617ed4015941068f81af9a7320f768d9881807245063edfe796",
-                    "bce41bc7862ee06b4aaef9dfc91a5162c5e6809c27c72f61719ff4cc004642ee"),
+    (3, "3inst"): (
+        "ad7eb4661b17e6e25e5455294479b0acfd9a62725eca78a146d6f99a9f80607c",
+        "eebc06f49002dabfcd390603b7c31e85f61166b04594023b0a26b862870d2ed0",
+    ),
+    (8, "mcg"): (
+        "7ee5f07c2158e88f639e5a7dfb37bb51bb98397724fd2e88f8ab14be94cb9ed3",
+        "b958e5dcae8a7ab1b0b6b4192973e9637dbe33c46e42e0cb31dc9e8da0fb43c8",
+    ),
+    (1, "mul1"): (
+        "e4d88090af7690e1b776529853a1a73ec9be568db8f8e6733bce7a51709e3cd6",
+        "b32f0beb469b3099fc0a52df77503df34eccf5b74877dc328e53bf21d9c52563",
+    ),
+    (1.5, "mul1"): (
+        "20f1547e7040f662dced7ae2b02f54f78aee0404eb9ee669052ed994191a0885",
+        "f444198520fe9b766ae986cfa3f4f1a67dcd03b6fdea3f7aa0e2930efbafcd88",
+    ),
+    (2.5, "mul1"): (
+        "7655ccbade36442ce1a153f5597ca09611353f9f6a319065af0da4a8c43c3ce8",
+        "06e0ab7d5993e10992461543df278033cd9009be510978e48fbf8323bda9fb36",
+    ),
+    (3.5, "mul1"): (
+        "1ffe79c661650617ed4015941068f81af9a7320f768d9881807245063edfe796",
+        "bce41bc7862ee06b4aaef9dfc91a5162c5e6809c27c72f61719ff4cc004642ee",
+    ),
 }
 
 
@@ -44,16 +56,20 @@ def companions(codebook):
 
 def rotation(values, packed):
     if packed:
-        words = [sum((v < 0) << bit for bit, v in enumerate(values[i:i + 16]))
-                 for i in range(0, len(values), 16)]
+        words = [
+            sum((v < 0) << bit for bit, v in enumerate(values[i : i + 16])) for i in range(0, len(values), 16)
+        ]
         return "I16", [len(words)], struct.pack(f"<{len(words)}H", *words)
     return "F16", [len(values)], struct.pack(f"<{len(values)}e", *values)
 
 
 def packed_tiles(bits, codebook):
     size = 2 * int(bits * 16)
-    return b"".join(hashlib.shake_256(f"{bits}/{codebook}/{row}/{col}".encode()).digest(size)
-                    for row in range(16) for col in range(24))
+    return b"".join(
+        hashlib.shake_256(f"{bits}/{codebook}/{row}/{col}".encode()).digest(size)
+        for row in range(16)
+        for col in range(24)
+    )
 
 
 def fixture(path, bits, codebook, marker_value=None):
@@ -100,14 +116,19 @@ def oracle_digests(path):
     h = (1 - 2 * parity[idx[:, None] & idx[None, :]]).astype(np.float64)
     for bits, codebook in CASES:
         packed = np.frombuffer(packed_tiles(bits, codebook), dtype="<i2").reshape(16, 24, -1)
-        rotated = env["dequant_rotated"](packed, bits, codebook)[I:I + 128, O:O + 128]
+        rotated = env["dequant_rotated"](packed, bits, codebook)[I : I + 128, O : O + 128]
         a, b = companions(codebook)
         # Equivalent to upstream dequant() with exact dyadic arithmetic:
         # the combined normalization of the two Hadamards is 1/128.
         original = (h @ rotated.astype(np.float64) @ h) / 128
-        original = original * np.array(a[I:I + 128])[:, None] * np.array(b[O:O + 128])[None, :]
-        yield (bits, codebook), tuple(hashlib.sha256(array.tobytes()).hexdigest()
-                                     for array in (rotated.astype("<f2"), original.astype("<f8")))
+        original = original * np.array(a[I : I + 128])[:, None] * np.array(b[O : O + 128])[None, :]
+        yield (
+            (bits, codebook),
+            tuple(
+                hashlib.sha256(array.tobytes()).hexdigest()
+                for array in (rotated.astype("<f2"), original.astype("<f8"))
+            ),
+        )
 
 
 class DecodeEXL3(unittest.TestCase):
@@ -117,8 +138,12 @@ class DecodeEXL3(unittest.TestCase):
         self.path = Path(tmp.name) / "model.safetensors"
 
     def run_cli(self, *args):
-        return subprocess.run([sys.executable, "-B", str(CLI), str(self.path), "linear", *args],
-                              text=True, capture_output=True, timeout=10)
+        return subprocess.run(
+            [sys.executable, "-B", str(CLI), str(self.path), "linear", *args],
+            text=True,
+            capture_output=True,
+            timeout=10,
+        )
 
     def test_integer_block_uses_native_tile_order_and_wraparound(self):
         fixture(self.path, 3, "3inst")
@@ -155,14 +180,15 @@ class DecodeEXL3(unittest.TestCase):
         self.assertIn("incorrect multiplier", result.stderr)
         self.assertEqual(result.stdout, "")
         fixture(self.path, 2.5, "mul1")
-        for origin, message in ((("16", "0"), "128-aligned"),
-                                (("0", "384"), "beyond the padded matrix")):
+        for origin, message in ((("16", "0"), "128-aligned"), (("0", "384"), "beyond the padded matrix")):
             result = self.run_cli("--origin", *origin)
             self.assertEqual(result.returncode, 2, result)
             self.assertIn(message, result.stderr)
             self.assertEqual(result.stdout, "")
 
-    @unittest.skipUnless(os.environ.get("EXL3_UPSTREAM_TRELLIS"),
-                         "set EXL3_UPSTREAM_TRELLIS to pinned upstream tests/testlib/trellis.py")
+    @unittest.skipUnless(
+        os.environ.get("EXL3_UPSTREAM_TRELLIS"),
+        "set EXL3_UPSTREAM_TRELLIS to pinned upstream tests/testlib/trellis.py",
+    )
     def test_goldens_against_pinned_source(self):
         self.assertEqual(dict(oracle_digests(Path(os.environ["EXL3_UPSTREAM_TRELLIS"]))), GOLDENS)

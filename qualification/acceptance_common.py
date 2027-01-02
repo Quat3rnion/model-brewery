@@ -12,16 +12,11 @@ import subprocess
 # SHA-256 of each pinned runtime manifest. A script that trusts a manifest
 # stored beside the files it lists proves nothing about those files.
 MANIFESTS = {
-    "lanternfish-0ea30b3.libs.sha256":
-        "037781db1877dd21d9d09d9efd81780c1b611c4c2465bb5803a0bc423413e5c6",
-    "lanternfish-1bcb466":
-        "abd498da542c6375d1713a39178e60ba487108a743eaa6f718aab959cde5b3d0",
-    "lanternfish-d842085":
-        "b675f630d4993d37b80002266814adccf5a70fb14e0443854ff47a5c4b9581e3",
-    "lanternfish-x3-fa0e8c5":
-        "a6b0816755e6030d22fdce0a140911a3e0d64b407bac6043289a5f090ae85eb6",
-    "lanternfish-x4c-e0fd1b7":
-        "9d82395374092c9794389c6833e0d8389230e87fc4e4c4c8c4de150082cef8dd",
+    "lanternfish-0ea30b3.libs.sha256": "037781db1877dd21d9d09d9efd81780c1b611c4c2465bb5803a0bc423413e5c6",
+    "lanternfish-1bcb466": "abd498da542c6375d1713a39178e60ba487108a743eaa6f718aab959cde5b3d0",
+    "lanternfish-d842085": "b675f630d4993d37b80002266814adccf5a70fb14e0443854ff47a5c4b9581e3",
+    "lanternfish-x3-fa0e8c5": "a6b0816755e6030d22fdce0a140911a3e0d64b407bac6043289a5f090ae85eb6",
+    "lanternfish-x4c-e0fd1b7": "9d82395374092c9794389c6833e0d8389230e87fc4e4c4c8c4de150082cef8dd",
 }
 BINARIES = ("brewery", "brewery-dispatch", "brewery-engine", "brewery-worker")
 
@@ -46,8 +41,7 @@ def check_manifest(manifest, pin=None):
     """Check the manifest against its pin, then every file it lists."""
     name = manifest.parent.name if manifest.name == "SHA256SUMS" else manifest.name
     require(sha(manifest) == (pin or MANIFESTS[name]), f"runtime manifest pin mismatch: {manifest}")
-    subprocess.run(["sha256sum", "--check", "--quiet", manifest.name],
-                   cwd=manifest.parent, check=True)
+    subprocess.run(["sha256sum", "--check", "--quiet", manifest.name], cwd=manifest.parent, check=True)
 
 
 def binary_hashes(bins):

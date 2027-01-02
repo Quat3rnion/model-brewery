@@ -1,4 +1,5 @@
 """Dedicated Brewery worker engine: one pinned BF16 gate -> GGUF Q8_0."""
+
 import errno
 import fcntl
 import hashlib
@@ -48,8 +49,11 @@ class Progress:
     def advance(self, count):
         self.detail["completed"] += count
         # A full count is published only after the phase's checks succeed.
-        if (self.path and self.detail["completed"] < self.detail["total"]
-                and time.monotonic() - self.last >= self.INTERVAL):
+        if (
+            self.path
+            and self.detail["completed"] < self.detail["total"]
+            and time.monotonic() - self.last >= self.INTERVAL
+        ):
             self.publish()
 
     def publish(self):
@@ -59,8 +63,9 @@ class Progress:
         self.detail["updated_at_ms"] = time.time_ns() // 1_000_000
         tmp = None
         try:
-            with tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, prefix=".hy4-progress-",
-                                             delete=False) as f:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=self.path.parent, prefix=".hy4-progress-", delete=False
+            ) as f:
                 tmp = f.name
                 json.dump(self.detail, f, separators=(",", ":"))
             os.replace(tmp, self.path)
@@ -123,9 +128,11 @@ def layout(header, common, tensors, disk, size):
     }
     for key, (t, val) in expected.items():
         actual, a, b = slots[key]
-        require(actual == t and (val is None or header[a:b] ==
-                ((struct.pack("<Q", len(val)) if t == 8 else b"") + val)),
-                f"Unexpected Hy4 metadata: {key}")
+        require(
+            actual == t
+            and (val is None or header[a:b] == ((struct.pack("<Q", len(val)) if t == 8 else b"") + val)),
+            f"Unexpected Hy4 metadata: {key}",
+        )
     last = len(header)
     fields, tables = [], []
     for t in tensors:
@@ -136,33 +143,46 @@ def layout(header, common, tensors, disk, size):
         at = f.tell()
         qtype, offset = struct.unpack("<IQ", f.read(12))
         fields.append(at)
-        require((name, shape, qtype, offset) == (t["name"], t["shape"], t["qtype"], t["offset"]),
-                f"Control/preflight descriptor mismatch: {name}")
+        require(
+            (name, shape, qtype, offset) == (t["name"], t["shape"], t["qtype"], t["offset"]),
+            f"Control/preflight descriptor mismatch: {name}",
+        )
         amount = 4 * common.product(shape) if qtype == 26 else common.qtype_nbytes(qtype, shape)
         start = len(header) + offset
-        require(amount == t["nbytes"] and start >= last and start % 32 == 0,
-                f"Invalid Hy4 span: {name}")
+        require(amount == t["nbytes"] and start >= last and start % 32 == 0, f"Invalid Hy4 span: {name}")
         if t["role"] == "engram_disk":
-            require(start == (last if tables else disk) and qtype == 30 and shape[0] == 96,
-                    "Invalid BF16 Engram extent")
+            require(
+                start == (last if tables else disk) and qtype == 30 and shape[0] == 96,
+                "Invalid BF16 Engram extent",
+            )
             tables.append(dict(name=name, qtype=qtype, rows=shape[1], file_offset=start, bytes=amount))
         else:
             require(not tables and start == last and start + amount <= disk, "Invalid resident span")
         last = start + common.align(amount)
-    require(tables and disk % 65536 == 0 and last == size and
-            0 <= len(header) - f.tell() < 32 and not any(f.read()), "Invalid Hy4 tail/header padding")
+    require(
+        tables
+        and disk % 65536 == 0
+        and last == size
+        and 0 <= len(header) - f.tell() < 32
+        and not any(f.read()),
+        "Invalid Hy4 tail/header padding",
+    )
     return slots, fields, tables
 
 
 def source_gate(root, common, pins, shape):
-    index = json.loads(pinned(root, "model.safetensors.index.json",
-                              pins["model.safetensors.index.json"], 1 << 20))
+    index = json.loads(
+        pinned(root, "model.safetensors.index.json", pins["model.safetensors.index.json"], 1 << 20)
+    )
     cfg = json.loads(pinned(root, "config.json", pins["config.json"], 1 << 20))
-    require(index["weight_map"][SOURCE] == SHARD and cfg["model_type"] ==
-            cfg["text_config"]["model_type"] == "hy_v4_flash", "Not the pinned Hy4 gate source")
+    require(
+        index["weight_map"][SOURCE] == SHARD
+        and cfg["model_type"] == cfg["text_config"]["model_type"] == "hy_v4_flash",
+        "Not the pinned Hy4 gate source",
+    )
     with helpers.member(root, SHARD) as (f, size):
         fd = f.fileno()
-        n, = struct.unpack("<Q", read(fd, 8, 0))
+        (n,) = struct.unpack("<Q", read(fd, 8, 0))
         require(0 < n <= helpers.HEADER_MAX and n + 8 <= size, "Invalid gate shard header")
         # Same strict bounded Halo parser as metadata planning; no buffered read.
         common.open = lambda path, mode: helpers.HeaderReader(f, n + 8)
@@ -170,8 +190,12 @@ def source_gate(root, common, pins, shape):
             gate = common.load_safetensors_header(f"/proc/self/fd/{fd}")[SOURCE]
         finally:
             del common.open
-        require(gate["dtype"] == "BF16" and gate["shape"] == shape[::-1] and
-                gate["nbytes"] == 2 * common.product(shape), "Source gate shape/dtype mismatch")
+        require(
+            gate["dtype"] == "BF16"
+            and gate["shape"] == shape[::-1]
+            and gate["nbytes"] == 2 * common.product(shape),
+            "Source gate shape/dtype mismatch",
+        )
         return read(fd, gate["nbytes"], gate["offset"])
 
 
@@ -181,7 +205,7 @@ def copy_span(src, dst, start, length, shift, block, progress):
     cloned = 0
     if lo < hi and shift % block == 0:
         try:
-            fcntl.ioctl(dst, 0x4020940d, struct.pack("=qQQQ", src, lo, hi - lo, lo + shift))
+            fcntl.ioctl(dst, 0x4020940D, struct.pack("=qQQQ", src, lo, hi - lo, lo + shift))
             cloned = hi - lo
         except OSError as error:
             if error.errno not in (errno.EXDEV, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTTY):
@@ -200,7 +224,7 @@ def encode(quant, raw, shape, tile=128, progress=None):
     np = quant.np
     width, rows = shape
     for row in range(0, rows, tile):
-        block = raw[2 * width * row:2 * width * (row + tile)]
+        block = raw[2 * width * row : 2 * width * (row + tile)]
         values = (np.frombuffer(block, "<u2").astype(np.uint32) << 16).view(np.float32)
         require(np.isfinite(values).all(), "Nonfinite source gate")
         encoded = quant.encode(values.reshape(-1, width), 8)
@@ -213,13 +237,19 @@ def convert(control, preflight, library, source, common, pin, pins, progress):
     with helpers.directory(preflight.parent) as root:
         report = json.loads(pinned(root, preflight.name, pins["preflight"], 1 << 20))
     tensors = report["tensors"]
-    i, = (i for i, t in enumerate(tensors) if t["name"] == TARGET)
+    (i,) = (i for i, t in enumerate(tensors) if t["name"] == TARGET)
     target = tensors[i]
     shape = target["shape"]
     release = pins is PINS
-    require(report["architecture"] == "hy_v4_flash" and report["source_revision"] == pin.REVISION
-            and target["source"] == SOURCE and target["qtype"] == 30 and len(shape) == 2
-            and 0 < target["nbytes"] <= 50331648, "Unexpected pinned gate descriptor")
+    require(
+        report["architecture"] == "hy_v4_flash"
+        and report["source_revision"] == pin.REVISION
+        and target["source"] == SOURCE
+        and target["qtype"] == 30
+        and len(shape) == 2
+        and 0 < target["nbytes"] <= 50331648,
+        "Unexpected pinned gate descriptor",
+    )
     if release:
         require(len(tensors) == 1477 and shape == [3072, 8192], "Unexpected release geometry")
     data, disk = report["data_offset"], report["engram_file_offset"]
@@ -232,7 +262,10 @@ def convert(control, preflight, library, source, common, pin, pins, progress):
     require(shift < 0 and shift % 65536 == 0 and size + shift <= MAX_FILE, "Unexpected gate size shift")
     if release:
         require(size + shift == MAX_FILE, "Unexpected release output extent")
-    with helpers.directory(control.parent) as control_root, helpers.member(control_root, control.name) as (f, length):
+    with (
+        helpers.directory(control.parent) as control_root,
+        helpers.member(control_root, control.name) as (f, length),
+    ):
         src = f.fileno()
         require(size == length, "Wrong immutable control extent")
         header = read(src, data, 0)
@@ -245,8 +278,10 @@ def convert(control, preflight, library, source, common, pin, pins, progress):
         # Retain a descriptor-bound read-only codec fd so the hash and dlopen
         # refer to the same file. The deployment also mounts it read-only.
         with helpers.directory(library.parent) as root, helpers.member(root, library.name) as (lib, n):
-            require(n <= 1 << 20 and helpers.sha(read(lib.fileno(), n, 0)) == pins["quantizer"],
-                    "Pinned quantizer SHA-256 mismatch")
+            require(
+                n <= 1 << 20 and helpers.sha(read(lib.fileno(), n, 0)) == pins["quantizer"],
+                "Pinned quantizer SHA-256 mismatch",
+            )
             quant = common.Quantizer(f"/proc/self/fd/{lib.fileno()}")
             progress.start("hy4_encode_gate", "items", shape[1])
             q8 = b"".join(encode(quant, bf16, shape, progress=progress))
@@ -254,8 +289,8 @@ def convert(control, preflight, library, source, common, pin, pins, progress):
             progress.publish()
             candidate = bytearray(header)
             _, a, b = slots["halo.hy4.quantization"]
-            require(header[a+8:b] == OLD, "Unexpected control quantization description")
-            candidate[a+8:b] = NEW
+            require(header[a + 8 : b] == OLD, "Unexpected control quantization description")
+            candidate[a + 8 : b] = NEW
             struct.pack_into("<Q", candidate, slots["halo.hy4.engram.file_offset"][1], disk + shift)
             updated = []
             for j, t in enumerate(tensors):
@@ -266,13 +301,48 @@ def convert(control, preflight, library, source, common, pin, pins, progress):
                     new["offset"] += shift
                 struct.pack_into("<IQ", candidate, fields[j], new["qtype"], new["offset"])
                 updated.append(new)
-            return write_verified(src, header, bytes(candidate), data, at, end, size,
-                                  shift, bf16, q8, quant, shape, common, updated, old_tables, pins, pin,
-                                  progress)
+            return write_verified(
+                src,
+                header,
+                bytes(candidate),
+                data,
+                at,
+                end,
+                size,
+                shift,
+                bf16,
+                q8,
+                quant,
+                shape,
+                common,
+                updated,
+                old_tables,
+                pins,
+                pin,
+                progress,
+            )
 
 
-def write_verified(src, header, candidate, data, at, end, size, shift, bf16, q8,
-                   quant, shape, common, updated, old_tables, pins, pin, progress):
+def write_verified(
+    src,
+    header,
+    candidate,
+    data,
+    at,
+    end,
+    size,
+    shift,
+    bf16,
+    q8,
+    quant,
+    shape,
+    common,
+    updated,
+    old_tables,
+    pins,
+    pin,
+    progress,
+):
     partial = Path(".gate.partial")
     fs = os.statvfs(".")
     require(fs.f_bavail * fs.f_frsize >= size + shift + (1 << 30), "Insufficient Hy4 scratch space")
@@ -323,21 +393,50 @@ def write_verified(src, header, candidate, data, at, end, size, shift, bf16, q8,
         os.fsync(dst)
         progress.publish()
     return dict(
-        kind="hy4_gate_encode", verified=True, runtime_ready=False, source_revision=pin.REVISION,
-        control_sha256=hc.hexdigest(), preflight_sha256=pins["preflight"],
-        quantizer_sha256=pins["quantizer"], source_metadata_sha256={
-            k: pins[k] for k in ("config.json", "model.safetensors.index.json")},
-        source_bf16_matches_control=True, unchanged_tensor_payloads=len(updated)-1,
-        verified_tensor_spans=len(updated), data_offset=data, header_sha256=helpers.sha(candidate),
-        resident_bytes=tables[0]["file_offset"], resident_delta_bytes=shift,
-        base_resident_bytes=old_tables[0]["file_offset"], reflink_bytes=clones,
-        unchanged_prefix=dict(control_offset=data, file_offset=data, bytes=at-data, sha256=prefix.hexdigest()),
-        unchanged_suffix=dict(control_offset=end, file_offset=end+shift, bytes=size-end, sha256=suffix.hexdigest()),
-        engram=dict(file_offset=tables[0]["file_offset"], disk_bytes=size-old_tables[0]["file_offset"], tables=tables),
-        target=dict(name=TARGET, source=SOURCE, source_shard=SHARD, shape=shape, file_offset=at, qtype_before=30,
-                    qtype=8, bytes=len(q8), source_bf16_sha256=helpers.sha(bf16), sha256=helpers.sha(q8)),
-        artifact=dict(path=str(Path.cwd()/"hy4-gate-q8.gguf"), kind="gguf", bytes=size+shift, sha256=hn.hexdigest()),
-        receipt_path=str(Path.cwd()/"hy4-gate-q8.json"),
+        kind="hy4_gate_encode",
+        verified=True,
+        runtime_ready=False,
+        source_revision=pin.REVISION,
+        control_sha256=hc.hexdigest(),
+        preflight_sha256=pins["preflight"],
+        quantizer_sha256=pins["quantizer"],
+        source_metadata_sha256={k: pins[k] for k in ("config.json", "model.safetensors.index.json")},
+        source_bf16_matches_control=True,
+        unchanged_tensor_payloads=len(updated) - 1,
+        verified_tensor_spans=len(updated),
+        data_offset=data,
+        header_sha256=helpers.sha(candidate),
+        resident_bytes=tables[0]["file_offset"],
+        resident_delta_bytes=shift,
+        base_resident_bytes=old_tables[0]["file_offset"],
+        reflink_bytes=clones,
+        unchanged_prefix=dict(
+            control_offset=data, file_offset=data, bytes=at - data, sha256=prefix.hexdigest()
+        ),
+        unchanged_suffix=dict(
+            control_offset=end, file_offset=end + shift, bytes=size - end, sha256=suffix.hexdigest()
+        ),
+        engram=dict(
+            file_offset=tables[0]["file_offset"],
+            disk_bytes=size - old_tables[0]["file_offset"],
+            tables=tables,
+        ),
+        target=dict(
+            name=TARGET,
+            source=SOURCE,
+            source_shard=SHARD,
+            shape=shape,
+            file_offset=at,
+            qtype_before=30,
+            qtype=8,
+            bytes=len(q8),
+            source_bf16_sha256=helpers.sha(bf16),
+            sha256=helpers.sha(q8),
+        ),
+        artifact=dict(
+            path=str(Path.cwd() / "hy4-gate-q8.gguf"), kind="gguf", bytes=size + shift, sha256=hn.hexdigest()
+        ),
+        receipt_path=str(Path.cwd() / "hy4-gate-q8.json"),
     )
 
 
@@ -356,12 +455,17 @@ def main(*, pins=PINS):
     require(len(raw) <= 65536, "Hy4 job envelope too large")
     job = json.loads(raw)
     inputs = job.get("inputs", [])
-    require(job.get("kind") == "convert" and job.get("prompt") is None
-            and job.get("options") == {"hy4_overrides": {TARGET: "Q8_0"}}
-            and len(inputs) == 1 and inputs[0].get("host") == host
-            and inputs[0].get("path") == source and inputs[0].get("kind") == "hf"
-            and inputs[0].get("integrity_basis") == "hy4_metadata_only",
-            "Invalid dedicated Hy4 encode request")
+    require(
+        job.get("kind") == "convert"
+        and job.get("prompt") is None
+        and job.get("options") == {"hy4_overrides": {TARGET: "Q8_0"}}
+        and len(inputs) == 1
+        and inputs[0].get("host") == host
+        and inputs[0].get("path") == source
+        and inputs[0].get("kind") == "hf"
+        and inputs[0].get("integrity_basis") == "hy4_metadata_only",
+        "Invalid dedicated Hy4 encode request",
+    )
     _, pin = helpers.halo_modules(Path(tools))
     common = sys.modules["gguf_common"]
     progress = Progress(os.getenv("BREWERY_HY4_PROGRESS"))

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Compare all decoded F32 values of one HGN extension to a native GGML oracle."""
+
 import argparse
 import hashlib
 import json
@@ -25,8 +26,10 @@ def verify_bounds(path):
 
 def differences(expected, actual):
     if actual.dtype != np.dtype("float32") or actual.size != expected.size:
-        raise ValueError(f"reader returned {actual.size} values of type {actual.dtype}, "
-                         f"expected {expected.size} float32 values")
+        raise ValueError(
+            f"reader returned {actual.size} values of type {actual.dtype}, "
+            f"expected {expected.size} float32 values"
+        )
     actual = actual.ravel()
     a, b = expected.view(np.uint32), actual.view(np.uint32)
     wrong = np.flatnonzero(a != b)
@@ -72,8 +75,9 @@ def compare(native, source, container):
             raise ValueError(f"{name}: missing reader tensor or different GGML type")
         if np.prod(reader.tensors[name].shape, dtype=object) != size:
             raise ValueError(f"{name}: reader tensor dimensions do not match native element count")
-        rows.append({"name": name, "type": type_name, "values": size,
-                     **differences(expected, reader.decode(name))})
+        rows.append(
+            {"name": name, "type": type_name, "values": size, **differences(expected, reader.decode(name))}
+        )
         seen.add(name)
         count += size
     if not rows or set(reader.tensors) != seen:
@@ -83,8 +87,9 @@ def compare(native, source, container):
         "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "hgn_sha256": hashlib.sha256(container.read_bytes()).hexdigest(),
         "values": count,
-        "equal": not any(row[key] for row in rows for key in
-                         ("bit_mismatches", "nonfinite_native", "nonfinite_reader")),
+        "equal": not any(
+            row[key] for row in rows for key in ("bit_mismatches", "nonfinite_native", "nonfinite_reader")
+        ),
         "tensors": rows,
     }
 

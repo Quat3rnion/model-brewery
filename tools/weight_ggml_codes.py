@@ -50,7 +50,7 @@ def _read(block, ggml_type, index):
         raise ValueError(f"{ggml_type} requires exactly {size} block bytes")
     if type(index) is not int or not 0 <= index < BLOCK_CELLS:
         raise ValueError("GGML cell index must be an integer from 0 to 31")
-    scale, = struct.unpack_from("<e", block)
+    (scale,) = struct.unpack_from("<e", block)
     if not math.isfinite(scale):
         raise ValueError("nonfinite GGML block scale")
     if ggml_type == "Q4_0":
@@ -60,7 +60,7 @@ def _read(block, ggml_type, index):
     else:
         byte_index = 2 + index
         shift = 0
-        code, = struct.unpack_from("b", block, byte_index)
+        (code,) = struct.unpack_from("b", block, byte_index)
     return Cell(code, scale, code * scale), byte_index, shift, minimum, maximum
 
 
@@ -77,7 +77,7 @@ def _write(block, ggml_type, state, code):
     else:
         byte = code & 255
     after = Cell(code, before.scale, code * before.scale)
-    return Edit(before, after, block[:byte_index] + bytes((byte,)) + block[byte_index + 1:], byte_index)
+    return Edit(before, after, block[:byte_index] + bytes((byte,)) + block[byte_index + 1 :], byte_index)
 
 
 def _finite_value(value):
@@ -149,5 +149,6 @@ def candidates(block: bytes, ggml_type: str, index: int) -> tuple[Edit, ...]:
     before, _, _, minimum, maximum = state
     if before.scale == 0:
         return ()
-    return tuple(_write(block, ggml_type, state, code) for code in range(minimum, maximum + 1)
-                 if code != before.code)
+    return tuple(
+        _write(block, ggml_type, state, code) for code in range(minimum, maximum + 1) if code != before.code
+    )

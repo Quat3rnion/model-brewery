@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 import numpy as np
-from gguf import GGML_QUANT_SIZES, GGMLQuantizationType, GGUFReader, GGUFWriter, LlamaFileType
+from gguf import GGML_QUANT_SIZES, GGUFReader, GGUFWriter, LlamaFileType
 
 CATALOG = Path(__file__).resolve().parents[1] / "crates/controller/src/gguf_catalog.json"
 REVISION = "184f6536024668e8908ab8c86033d56708e62b40"
@@ -45,8 +45,9 @@ def save(writer):
 def weights(shape, seed):
     index = np.arange(np.prod(shape), dtype=np.int64)
     # Deterministic, signed, nontrivial values exactly representable as F32.
-    return ((((index * 127 + (index // 256) * 31 + seed) % 1021) - 510)
-            .astype(np.float32) / 512).reshape(shape)
+    return ((((index * 127 + (index // 256) * 31 + seed) % 1021) - 510).astype(np.float32) / 512).reshape(
+        shape
+    )
 
 
 def fixtures(out, host):
@@ -89,11 +90,18 @@ def fixtures(out, host):
         writer.add_tensor(f"{name}.in_sum2", sums)
         writer.add_tensor(f"{name}.counts", np.full(experts, 32, dtype=np.float32))
     save(writer)
-    (out / "inputs.json").write_text(json.dumps({
-        "dense": {"kind": "gguf", "host": host, "path": str(out / "dense-f32.gguf")},
-        "moe": {"kind": "gguf", "host": host, "path": str(out / "moe-f32.gguf")},
-        "calibration": {"kind": "imatrix", "host": host, "path": str(out / CALIBRATION)},
-    }, indent=2) + "\n", encoding="utf-8")
+    (out / "inputs.json").write_text(
+        json.dumps(
+            {
+                "dense": {"kind": "gguf", "host": host, "path": str(out / "dense-f32.gguf")},
+                "moe": {"kind": "gguf", "host": host, "path": str(out / "moe-f32.gguf")},
+                "calibration": {"kind": "imatrix", "host": host, "path": str(out / CALIBRATION)},
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 def inspect(path):
@@ -113,18 +121,24 @@ def inspect(path):
             size = int(np.prod(shape)) // block * block_bytes
             begin = tensor.data_offset
             end = begin + size
-            need(data_offset <= begin and (begin - data_offset) % parsed.alignment == 0
-                 and end <= file_size, f"invalid payload extent for {tensor.name}")
+            need(
+                data_offset <= begin and (begin - data_offset) % parsed.alignment == 0 and end <= file_size,
+                f"invalid payload extent for {tensor.name}",
+            )
             ranges.append((begin, end))
             stream.seek(begin)
             payload = stream.read(size)
             need(len(payload) == size and size == tensor.n_bytes, f"short payload for {tensor.name}")
-            tensors[tensor.name] = {"shape": shape, "type": tensor_type.name, "type_id": int(tensor_type),
-                                    "bytes": size, "sha256": hashlib.sha256(payload).hexdigest()}
+            tensors[tensor.name] = {
+                "shape": shape,
+                "type": tensor_type.name,
+                "type_id": int(tensor_type),
+                "bytes": size,
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
     ranges.sort()
     need(all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])), "overlapping tensor payloads")
-    calibration = {k: v.contents() for k, v in parsed.fields.items()
-                   if k.startswith("quantize.imatrix.")}
+    calibration = {k: v.contents() for k, v in parsed.fields.items() if k.startswith("quantize.imatrix.")}
     return int(parsed.fields["general.file_type"].contents()), tensors, calibration
 
 
@@ -132,27 +146,51 @@ ALIASES = {"Q3_K": "Q3_K_M", "Q4_K": "Q4_K_M", "Q5_K": "Q5_K_M"}
 # Expected encoding of the aligned attention-Q probe, not a claim that all
 # tensors in a mixed preset use one type.
 PRESET_TARGETS = {
-    "MXFP4_MOE": "Q8_0", "IQ2_S": "IQ2_XS", "IQ2_M": "IQ2_S",
-    "IQ3_XXS": "IQ2_S", "IQ3_XS": "IQ3_XXS", "IQ3_M": "IQ3_S", "Q2_K_S": "Q2_K",
-    "Q3_K_S": "Q3_K", "Q3_K_M": "Q3_K", "Q3_K_L": "Q3_K",
-    "Q4_K_S": "Q4_K", "Q4_K_M": "Q4_K", "Q5_K_S": "Q5_K", "Q5_K_M": "Q5_K",
+    "MXFP4_MOE": "Q8_0",
+    "IQ2_S": "IQ2_XS",
+    "IQ2_M": "IQ2_S",
+    "IQ3_XXS": "IQ2_S",
+    "IQ3_XS": "IQ3_XXS",
+    "IQ3_M": "IQ3_S",
+    "Q2_K_S": "Q2_K",
+    "Q3_K_S": "Q3_K",
+    "Q3_K_M": "Q3_K",
+    "Q3_K_L": "Q3_K",
+    "Q4_K_S": "Q4_K",
+    "Q4_K_M": "Q4_K",
+    "Q5_K_S": "Q5_K",
+    "Q5_K_M": "Q5_K",
 }
 FFN_DOWN_TYPES = {
-    "IQ3_XXS": "IQ3_XXS", "IQ3_XS": "IQ3_S",
-    "Q2_K": "Q3_K", "Q3_K": "Q4_K", "Q3_K_M": "Q4_K", "Q3_K_L": "Q5_K",
-    "Q4_K": "Q6_K", "Q4_K_M": "Q6_K", "Q5_K": "Q6_K", "Q5_K_M": "Q6_K",
+    "IQ3_XXS": "IQ3_XXS",
+    "IQ3_XS": "IQ3_S",
+    "Q2_K": "Q3_K",
+    "Q3_K": "Q4_K",
+    "Q3_K_M": "Q4_K",
+    "Q3_K_L": "Q5_K",
+    "Q4_K": "Q6_K",
+    "Q4_K_M": "Q6_K",
+    "Q5_K": "Q6_K",
+    "Q5_K_M": "Q6_K",
 }
 EMBED_TYPES = {
-    "Q2_0": "Q4_K", "TQ1_0": "Q4_K", "TQ2_0": "Q4_K",
-    "IQ2_XXS": "Q2_K", "IQ2_XS": "Q2_K", "IQ1_S": "Q2_K", "IQ1_M": "Q2_K",
-    "IQ2_S": "IQ3_S", "IQ2_M": "IQ3_S", "IQ3_XXS": "IQ3_S", "IQ3_XS": "IQ3_S",
+    "Q2_0": "Q4_K",
+    "TQ1_0": "Q4_K",
+    "TQ2_0": "Q4_K",
+    "IQ2_XXS": "Q2_K",
+    "IQ2_XS": "Q2_K",
+    "IQ1_S": "Q2_K",
+    "IQ1_M": "Q2_K",
+    "IQ2_S": "IQ3_S",
+    "IQ2_M": "IQ3_S",
+    "IQ3_XXS": "IQ3_S",
+    "IQ3_XS": "IQ3_S",
 }
 OUTPUT_Q5_K = {"IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "IQ1_S", "IQ1_M"}
 
 
 def baseline_types(preset, target_type):
-    output_type = ("Q5_K" if preset in OUTPUT_Q5_K else
-                   preset if preset in {"F16", "BF16", "Q8_0"} else "Q6_K")
+    output_type = "Q5_K" if preset in OUTPUT_Q5_K else preset if preset in {"F16", "BF16", "Q8_0"} else "Q6_K"
     return {
         "token_embd.weight": EMBED_TYPES.get(preset, target_type),
         "output.weight": output_type,
@@ -171,8 +209,13 @@ def run_case(binary, out, name, mode, preset, calibration, exact, inputs):
     cmd += [str(out / f"{mode}-f32.gguf"), str(path), preset, NTHREADS]
     log = out / f"{name}.log"
     with log.open("wb") as stream:
-        proc = subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT, timeout=30,
-                              env={**os.environ, "OMP_NUM_THREADS": NTHREADS})
+        proc = subprocess.run(
+            cmd,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            timeout=30,
+            env={**os.environ, "OMP_NUM_THREADS": NTHREADS},
+        )
     need(proc.returncode == 0, f"encoder exited {proc.returncode}; see {log.name}")
     ftype, tensors, imatrix = inspect(path)
     source = inputs[mode]
@@ -185,9 +228,11 @@ def run_case(binary, out, name, mode, preset, calibration, exact, inputs):
     expected = exact["id"] if exact is not None else PRESET_TARGETS.get(preset, preset)
     case = {"file_type": ftype, "tensors": tensors}
     errors = []
-    if calibration and (imatrix.get("quantize.imatrix.dataset") != DATASET
-                        or imatrix.get("quantize.imatrix.entries_count") != 5
-                        or imatrix.get("quantize.imatrix.chunks_count") != 1):
+    if calibration and (
+        imatrix.get("quantize.imatrix.dataset") != DATASET
+        or imatrix.get("quantize.imatrix.entries_count") != 5
+        or imatrix.get("quantize.imatrix.chunks_count") != 1
+    ):
         errors.append("output did not record the synthetic importance matrix")
     if not calibration and imatrix:
         errors.append("unexpected importance matrix metadata")
@@ -209,8 +254,11 @@ def run_case(binary, out, name, mode, preset, calibration, exact, inputs):
             wanted = "MXFP4" if tensor == EXPERT else "F32" if tensor == NORM else "Q8_0"
             if actual["type"] != wanted:
                 errors.append(f"{tensor}: expected {wanted}, got {actual['type']}")
-        case["note"] = ("Dense weights are Q8_0, not MXFP4" if mode == "dense"
-                        else "Only aligned expert weights are MXFP4")
+        case["note"] = (
+            "Dense weights are Q8_0, not MXFP4"
+            if mode == "dense"
+            else "Only aligned expert weights are MXFP4"
+        )
     else:
         for tensor, wanted in baseline_types(preset, expected).items():
             if tensors[tensor]["type"] != wanted:
@@ -220,11 +268,15 @@ def run_case(binary, out, name, mode, preset, calibration, exact, inputs):
 
 def smoke(binary, out):
     catalog = json.loads(CATALOG.read_text())
-    need(catalog["encoder_revision"] == REVISION, "catalog changed encoder revision; review fixture expectations")
+    need(
+        catalog["encoder_revision"] == REVISION,
+        "catalog changed encoder revision; review fixture expectations",
+    )
     # This oracle is linked to the stock reader. Fork-specific layouts
     # have a separate quantizer and must be exercised by its matching reader.
-    presets, exacts = ([p for p in catalog[k] if not p.get("encoder_family")]
-                       for k in ("presets", "tensor_types"))
+    presets, exacts = (
+        [p for p in catalog[k] if not p.get("encoder_family")] for k in ("presets", "tensor_types")
+    )
     need(len(presets) == len({p["id"] for p in presets}) == 37, "expected 37 unique global presets")
     need(len(exacts) == len({p["id"] for p in exacts}) == 27, "expected 27 unique exact types")
     inputs = {mode: inspect(out / f"{mode}-f32.gguf")[1] for mode in ("dense", "moe")}
@@ -236,8 +288,15 @@ def smoke(binary, out):
             case, errors = run_case(binary, out, name, mode, preset, imatrix, exact, inputs)
         except (OSError, ValueError, KeyError, IndexError, subprocess.TimeoutExpired) as exc:
             case, errors = {}, [str(exc)]
-        row = {"case": name, "preset": preset, "fixture": mode, "calibration": imatrix,
-               **case, "status": "failed" if errors else "passed", "errors": errors}
+        row = {
+            "case": name,
+            "preset": preset,
+            "fixture": mode,
+            "calibration": imatrix,
+            **case,
+            "status": "failed" if errors else "passed",
+            "errors": errors,
+        }
         runs.append(row)
         print(f"{row['status']:6} {name}" + (f": {'; '.join(errors)}" if errors else ""), flush=True)
         return row
@@ -256,11 +315,21 @@ def smoke(binary, out):
     failed = sum(row["status"] == "failed" for row in runs)
     with binary.open("rb") as stream:
         binary_sha = hashlib.file_digest(stream, "sha256").hexdigest()
-    (out / "report.json").write_text(json.dumps({
-        "schema": "brewery-gguf-catalog-smoke-v1", "catalog_revision": REVISION,
-        "encoder_binary_sha256": binary_sha,
-        "case_count": len(runs), "failed": failed, "runs": runs,
-    }, indent=2) + "\n", encoding="utf-8")
+    (out / "report.json").write_text(
+        json.dumps(
+            {
+                "schema": "brewery-gguf-catalog-smoke-v1",
+                "catalog_revision": REVISION,
+                "encoder_binary_sha256": binary_sha,
+                "case_count": len(runs),
+                "failed": failed,
+                "runs": runs,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     print(f"{len(runs) - failed}/{len(runs)} cases passed; report: {out / 'report.json'}")
     return int(bool(failed))
 
@@ -268,7 +337,9 @@ def smoke(binary, out):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new output directory")
-    parser.add_argument("--quantize", type=Path, help="existing pinned CPU llama-quantize executable; omit for fixture only")
+    parser.add_argument(
+        "--quantize", type=Path, help="existing pinned CPU llama-quantize executable; omit for fixture only"
+    )
     parser.add_argument("--host", default="fixture", help="registered worker alias used in inputs.json")
     args = parser.parse_args()
     out = args.out.resolve()

@@ -59,12 +59,15 @@ class TestSupervise(unittest.TestCase):
         args = [str(exe or self.exe), "-c", FIXTURE, str(port)]
         if accept_elsewhere:
             args.append(sys.executable)
-        proc = self.enterContext(subprocess.Popen(
-            args,
-            env={**os.environ, "BREWERY_DATA": str(data or self.data),
-                 "BREWERY_LISTEN": "127.0.0.1:0"},
-            stdout=subprocess.PIPE, text=True, start_new_session=True,
-        ))
+        proc = self.enterContext(
+            subprocess.Popen(
+                args,
+                env={**os.environ, "BREWERY_DATA": str(data or self.data), "BREWERY_LISTEN": "127.0.0.1:0"},
+                stdout=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        )
         self.addCleanup(self.stop, proc)
         return proc, int(proc.stdout.readline())
 
@@ -93,20 +96,29 @@ class TestSupervise(unittest.TestCase):
         _, port = self.fixture()
         for env in ({"HOME": str(self.root)}, {"BREWERY_DATA": str(self.data)}):
             env = {k: v for k, v in os.environ.items() if k != "BREWERY_DATA"} | env
-            result = subprocess.run([sys.executable, "-B", SHIM, "status", *self.args],
-                                    capture_output=True, text=True, timeout=5, env=env)
+            result = subprocess.run(
+                [sys.executable, "-B", SHIM, "status", *self.args],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=env,
+            )
             self.assertEqual(result.stdout.strip(), f"127.0.0.1:{port}", result.stderr)
 
     def status(self):
-        return subprocess.run([sys.executable, "-B", SHIM, "status", *self.args],
-                              capture_output=True, text=True, timeout=5)
+        return subprocess.run(
+            [sys.executable, "-B", SHIM, "status", *self.args], capture_output=True, text=True, timeout=5
+        )
 
     def serve(self):
         self.path = self.root / "upstream.sock"
-        proc = self.enterContext(subprocess.Popen(
-            [sys.executable, "-B", SHIM, "serve", *self.args, "--socket", str(self.path)],
-            stderr=subprocess.PIPE, text=True,
-        ))
+        proc = self.enterContext(
+            subprocess.Popen(
+                [sys.executable, "-B", SHIM, "serve", *self.args, "--socket", str(self.path)],
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        )
         self.addCleanup(self.stop, proc)
         return proc
 
@@ -135,8 +147,10 @@ class TestSupervise(unittest.TestCase):
         mismatch = self.status()
         self.assertEqual(mismatch.returncode, 1)
         events = [json.loads(line) for line in mismatch.stderr.splitlines() if line.startswith("{")]
-        self.assertIn({"event": "brewery_candidate_rejected", "pid": other_proc.pid,
-                       "reason": "brewery_data_mismatch"}, events)
+        self.assertIn(
+            {"event": "brewery_candidate_rejected", "pid": other_proc.pid, "reason": "brewery_data_mismatch"},
+            events,
+        )
         self.assertNotIn("other-data-secret-marker", mismatch.stderr)
 
         _, port = self.fixture()

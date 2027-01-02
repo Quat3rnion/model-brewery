@@ -19,7 +19,9 @@ class WorkerDrafts {
     });
   }
 
-  of(host: string, lane: string): Edits { return this.#all[key(host, lane)] ?? NONE; }
+  of(host: string, lane: string): Edits {
+    return this.#all[key(host, lane)] ?? NONE;
+  }
 
   set(host: string, lane: string, name: string, edit: Edit) {
     (this.#all[key(host, lane)] ??= {})[name] = edit;
@@ -28,13 +30,17 @@ class WorkerDrafts {
   /** Keep only the fields that `wanted` names. */
   keep(host: string, lane: string, wanted: (name: string) => boolean) {
     const id = key(host, lane);
-    const rest = Object.fromEntries(Object.entries(this.#all[id] ?? {}).filter(([name]) => wanted(name)));
+    const rest = Object.fromEntries(
+      Object.entries(this.#all[id] ?? {}).filter(([name]) => wanted(name)),
+    );
     if (Object.keys(rest).length) this.#all[id] = rest;
     else delete this.#all[id];
   }
 
   /** Hosts with a draft. */
-  hosts(): string[] { return [...new Set(Object.keys(this.#all).map((id) => id.split('\n')[0]))]; }
+  hosts(): string[] {
+    return [...new Set(Object.keys(this.#all).map((id) => id.split('\n')[0]))];
+  }
 }
 
 export const drafts = new WorkerDrafts();

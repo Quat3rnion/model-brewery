@@ -1,4 +1,5 @@
 """Public agent-client behavior with a disposable loopback HTTP server."""
+
 import contextlib
 import json
 import subprocess
@@ -24,6 +25,7 @@ class AgentCLI(unittest.TestCase):
                 self.send_header("Content-Type", mime)
                 self.end_headers()
                 self.wfile.write(content)
+
             do_GET = do_POST = reply
 
             def log_message(self, *args):
@@ -39,8 +41,9 @@ class AgentCLI(unittest.TestCase):
                 thread.join()
 
     def invoke(self, url, *args, data=""):
-        return subprocess.run([sys.executable, CLI, "--url", url, *args], input=data, text=True,
-                              capture_output=True, timeout=7)
+        return subprocess.run(
+            [sys.executable, CLI, "--url", url, *args], input=data, text=True, capture_output=True, timeout=7
+        )
 
     def test_create_sends_one_key_and_json(self):
         with self.server(b'{"id":"receipt"}') as (url, calls):
@@ -55,27 +58,42 @@ class AgentCLI(unittest.TestCase):
     def test_workflow_commands_do_not_chain_child_jobs(self):
         ident = "6f36d330-f5ed-48fe-86b3-4b7df5c7296d"
         with self.server() as (url, calls):
-            for args in (("create", "conversions", "--key", "example"), ("conversions",),
-                         ("conversion", ident), ("cancel-conversion", ident)):
+            for args in (
+                ("create", "conversions", "--key", "example"),
+                ("conversions",),
+                ("conversion", ident),
+                ("cancel-conversion", ident),
+            ):
                 out = self.invoke(url, *args, data='{"input_ids":["a"]}')
                 self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual([(method, path) for method, path, _, _ in calls], [
-            ("POST", "/api/conversions"), ("GET", "/api/conversions/history"),
-            ("GET", f"/api/conversions/{ident}"), ("POST", f"/api/conversions/{ident}/cancel")])
+        self.assertEqual(
+            [(method, path) for method, path, _, _ in calls],
+            [
+                ("POST", "/api/conversions"),
+                ("GET", "/api/conversions/history"),
+                ("GET", f"/api/conversions/{ident}"),
+                ("POST", f"/api/conversions/{ident}/cancel"),
+            ],
+        )
 
     def test_history_commands_pass_filters_and_cursor(self):
         with self.server() as (url, calls):
-            for args in (("jobs", "--state", "failed", "--kind", "plan", "--cursor", "12"),
-                         ("conversions", "--format", "gguf", "--limit", "5")):
+            for args in (
+                ("jobs", "--state", "failed", "--kind", "plan", "--cursor", "12"),
+                ("conversions", "--format", "gguf", "--limit", "5"),
+            ):
                 out = self.invoke(url, *args)
                 self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual([path for _, path, _, _ in calls], [
-            "/api/jobs?state=failed&kind=plan&cursor=12",
-            "/api/conversions/history?format=gguf&limit=5"])
+        self.assertEqual(
+            [path for _, path, _, _ in calls],
+            ["/api/jobs?state=failed&kind=plan&cursor=12", "/api/conversions/history?format=gguf&limit=5"],
+        )
 
     def test_resume_delivers_only_complete_frame_and_marks_resync(self):
-        for kind, payload, rc in [("change", '{"id":9,"kind":"job.updated","entity_id":"j","state":"running"}', 0),
-                                  ("resync", '{"reason":"ahead","event_cursor":3}', 3)]:
+        for kind, payload, rc in [
+            ("change", '{"id":9,"kind":"job.updated","entity_id":"j","state":"running"}', 0),
+            ("resync", '{"reason":"ahead","event_cursor":3}', 3),
+        ]:
             marker = "id: 9\r\n" if kind == "change" else ""
             body = f": heartbeat\r\n\r\n{marker}event: {kind}\r\ndata: {payload}\r\n\r\n".encode()
             with self.server(body, "text/event-stream") as (url, _):
@@ -94,11 +112,19 @@ class AgentCLI(unittest.TestCase):
 
     def test_progress_reports_only_the_active_phase_not_a_job_percentage(self):
         ident = "6f36d330-f5ed-48fe-86b3-4b7df5c7296d"
-        sample = {"phase": "hashing_input", "completed": 51, "total": 100, "unit": "bytes",
-                  "updated_at_ms": 1}
+        sample = {
+            "phase": "hashing_input",
+            "completed": 51,
+            "total": 100,
+            "unit": "bytes",
+            "updated_at_ms": 1,
+        }
         for state in ("running", "succeeded"):
-            with self.server(json.dumps({"id": ident, "state": state, "progress": "Measured",
-                                         "progress_detail": sample}).encode()) as (url, calls):
+            with self.server(
+                json.dumps(
+                    {"id": ident, "state": state, "progress": "Measured", "progress_detail": sample}
+                ).encode()
+            ) as (url, calls):
                 out = self.invoke(url, "progress", ident)
                 self.assertEqual(out.returncode, 0, out.stderr)
                 expected = sample if state == "running" else None

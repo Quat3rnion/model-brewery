@@ -25,6 +25,7 @@ def tokenizer(path):
     if not any((path / f).exists() for f in ("tokenization_qwen4.py", "encoding_qwen4.py")):
         # Data-only tokenizer path. Do not resolve a class from checkpoint metadata.
         from transformers import PreTrainedTokenizerFast
+
         return PreTrainedTokenizerFast(
             tokenizer_file=str(path / "tokenizer.json"),
             chat_template=(path / "chat_template.jinja").read_text(),
@@ -44,13 +45,23 @@ def tokenizer(path):
 def inputs(tok, prompt):
     messages = [{"role": "system", "content": prompt["system"]}] if prompt["system"] else []
     messages.append({"role": "user", "content": prompt["user"]})
-    result = tok.apply_chat_template(messages, add_generation_prompt=True, tokenize=True,
-                                     return_dict=True, return_tensors="pt", reasoning_effort="off")
+    result = tok.apply_chat_template(
+        messages,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
+        reasoning_effort="off",
+    )
     ids = result["input_ids"]
     if ids.ndim != 2 or ids.shape[0] != 1 or not 0 < ids.shape[1] <= 4096:
         raise ValueError("invalid Qwen4 prompt token count")
-    return {"input_ids": ids, "attention_mask": result.get("attention_mask"),
-            "use_cache": False, "logits_to_keep": 1}
+    return {
+        "input_ids": ids,
+        "attention_mask": result.get("attention_mask"),
+        "use_cache": False,
+        "logits_to_keep": 1,
+    }
 
 
 def effect(a, b, direction):
@@ -74,9 +85,10 @@ def compute(model, layers, config, dataset, options):
             out = out[0] if isinstance(out, tuple) else out
             if from_end is not None and from_end >= out.shape[1]:
                 raise ValueError("relative capture position exceeds prompt length")
-            tail = out[0, -(from_end + 1):][:1] if from_end is not None else out[0, -last_k:]
+            tail = out[0, -(from_end + 1) :][:1] if from_end is not None else out[0, -last_k:]
             # Do not round the sum across hyper-connection streams in BF16.
             captured[number] = tail.double().reshape(-1, config.hc_count, config.hidden_size).sum(1).mean(0)
+
         return take
 
     for number in wanted:
@@ -89,7 +101,9 @@ def compute(model, layers, config, dataset, options):
             raise ValueError("incomplete Qwen4 residual capture")
         splits.setdefault((split, side), []).append(torch.stack([captured[l] for l in wanted]))
     train_a, train_b, test_a, test_b = (
-        torch.stack(splits[split, side]) for split in ("train", "held_out") for side in ("positive", "negative")
+        torch.stack(splits[split, side])
+        for split in ("train", "held_out")
+        for side in ("positive", "negative")
     )
     rows, fit_d = [], []
     for i, number in enumerate(wanted):
@@ -100,14 +114,29 @@ def compute(model, layers, config, dataset, options):
         unit = delta / norm if norm else None
         fit_d.append(effect(a, b, unit)[1] if unit is not None else None)
         margin, d = effect(sa, sb, unit) if unit is not None else (None, None)
-        rows.append(dict(layer=number, norm=norm, unit_vector=unit.float().tolist() if unit is not None else None,
-                         held_out_margin=margin, held_out_cohens_d=d,
-                         negative_mean=negative_mean.float().tolist(),
-                         mean_residual_norm=float((sa.norm(dim=1).mean() + sb.norm(dim=1).mean()) / 2)))
+        rows.append(
+            dict(
+                layer=number,
+                norm=norm,
+                unit_vector=unit.float().tolist() if unit is not None else None,
+                held_out_margin=margin,
+                held_out_cohens_d=d,
+                negative_mean=negative_mean.float().tolist(),
+                mean_residual_norm=float((sa.norm(dim=1).mean() + sb.norm(dim=1).mean()) / 2),
+            )
+        )
     ranked = [r for r in rows if r["held_out_cohens_d"] is not None and r["held_out_cohens_d"] > 0]
     best = max(ranked, key=lambda r: r["held_out_cohens_d"])["layer"] if ranked else None
-    return dict(fit=dict(role="l_out", train_pairs=len(train_a), held_out_pairs=len(test_a),
-                         selected_layer=best, layers=rows), fit_cohens_d=fit_d)
+    return dict(
+        fit=dict(
+            role="l_out",
+            train_pairs=len(train_a),
+            held_out_pairs=len(test_a),
+            selected_layer=best,
+            layers=rows,
+        ),
+        fit_cohens_d=fit_d,
+    )
 
 
 def screen(model, layers, config, dataset, options):
@@ -117,7 +146,11 @@ def screen(model, layers, config, dataset, options):
     mode = options["embedding_mode"]
     if marker >= config.vocab_size or len(vector) != config.hidden_size:
         raise ValueError("Qwen4 marker or direction does not match the checkpoint")
-    if embeddings and mode == "weight_edit" and (config.tie_word_embeddings or model.config.tie_word_embeddings):
+    if (
+        embeddings
+        and mode == "weight_edit"
+        and (config.tie_word_embeddings or model.config.tie_word_embeddings)
+    ):
         raise ValueError("the indexed weight editor does not edit tied embeddings")
     vector = vector / vector.norm()
     alpha = None
@@ -158,7 +191,7 @@ def screen(model, layers, config, dataset, options):
             else:
                 stock = baseline[i]
                 kl = max(0.0, float((stock.exp() * (stock - lp)).sum()))
-            score = row.setdefault(side, dict(n=0, marker_top1=0, mean_p_marker=0., mean_kl_first=0.))
+            score = row.setdefault(side, dict(n=0, marker_top1=0, mean_p_marker=0.0, mean_kl_first=0.0))
             score["n"] += 1
             score["marker_top1"] += int(lp.argmax()) == marker
             score["mean_p_marker"] += float(lp[marker].exp())
@@ -169,9 +202,19 @@ def screen(model, layers, config, dataset, options):
             for key in ("mean_p_marker", "mean_kl_first"):
                 score[key] /= score["n"]
         rows.append(row)
-    return dict(rows=rows, **{k: options[k] for k in (
-        "marker_token", "direction_id", "source_layer", "include_embeddings", "embedding_mode",
-    )})
+    return dict(
+        rows=rows,
+        **{
+            k: options[k]
+            for k in (
+                "marker_token",
+                "direction_id",
+                "source_layer",
+                "include_embeddings",
+                "embedding_mode",
+            )
+        },
+    )
 
 
 def main():
@@ -189,11 +232,19 @@ def main():
         raise ValueError("the direction runtime requires Qwen4 MoE")
     tok = tokenizer(path)
     job = json.loads(Path(job_path).read_text())
-    data = [(row["split"], side, inputs(tok, row[side]))
-            for row in job["rows"] for side in ("positive", "negative")]
+    data = [
+        (row["split"], side, inputs(tok, row[side]))
+        for row in job["rows"]
+        for side in ("positive", "negative")
+    ]
     model, info = Qwen4MoeForConditionalGeneration.from_pretrained(
-        path, local_files_only=True, use_safetensors=True, disable_mmap=False,
-        dtype=torch.bfloat16, attn_implementation="eager", output_loading_info=True,
+        path,
+        local_files_only=True,
+        use_safetensors=True,
+        disable_mmap=False,
+        dtype=torch.bfloat16,
+        attn_implementation="eager",
+        output_loading_info=True,
     )
     if any(info.values()):
         raise ValueError("missing or unexpected tensors in the indexed Qwen4 checkpoint")

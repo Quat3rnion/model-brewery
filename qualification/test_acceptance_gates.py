@@ -27,8 +27,11 @@ def write(path, matrices):
     for name, values in matrices.items():
         values = np.asarray(values, np.float32)
         raw = (values.view(np.uint32) >> 16).astype("<u2").tobytes()
-        header[name] = {"dtype": "BF16", "shape": list(values.shape),
-                        "data_offsets": [len(payload), len(payload) + len(raw)]}
+        header[name] = {
+            "dtype": "BF16",
+            "shape": list(values.shape),
+            "data_offsets": [len(payload), len(payload) + len(raw)],
+        }
         payload += raw
     encoded = json.dumps(header).encode()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -85,10 +88,19 @@ class StubPruner:
             self.child("parent", {name: PARENT for name in self.names()})
             return {"id": "parent", "sha256": "p"}
         if tool == "prune_model":
-            self.child(label, {name: self.mask(PARENT, args["pruning"]["basis_points"] * 40 // 10000)
-                               for name in self.names()})
-            return {"id": label, "state": "scratch", "qualification": "not release-qualified",
-                    "provenance": {"pruning": args["pruning"]}}
+            self.child(
+                label,
+                {
+                    name: self.mask(PARENT, args["pruning"]["basis_points"] * 40 // 10000)
+                    for name in self.names()
+                },
+            )
+            return {
+                "id": label,
+                "state": "scratch",
+                "qualification": "not release-qualified",
+                "provenance": {"pruning": args["pruning"]},
+            }
         raise AssertionError(f"the gate should have stopped before {tool}")
 
     def convert(self, row, assets, label):
@@ -144,8 +156,7 @@ class StubMerger:
         self.base = np.arange(896, dtype=np.float32) / 1024
 
     def child(self, name, values):
-        write(self.run / "state" / "scratch" / name / "model.safetensors",
-              {merge_script.w8.TENSOR: values})
+        write(self.run / "state" / "scratch" / name / "model.safetensors", {merge_script.w8.TENSOR: values})
 
     def open(self, request, timeout):
         body = json.loads(request.data)
@@ -157,8 +168,7 @@ class StubMerger:
         elif body["method"] == "tools/list":
             result = {"tools": [{"name": "merge_models"}]}
         else:
-            result = {"isError": False,
-                      "structuredContent": self.tool(params["name"], params["arguments"])}
+            result = {"isError": False, "structuredContent": self.tool(params["name"], params["arguments"])}
         return io.BytesIO(json.dumps({"result": result}).encode())
 
     def tool(self, name, args):
@@ -178,9 +188,12 @@ class StubMerger:
             return {"id": label, "sha256": "i" + label[-1]}
         if name == "merge_models":
             self.child("merged", self.effect(self.base))
-            return {"id": "merged", "state": "scratch",
-                    "qualification": merge_script.w8.QUALIFICATION,
-                    "provenance": {"parent_id": "base", "merge": {"inputs": args["inputs"]}}}
+            return {
+                "id": "merged",
+                "state": "scratch",
+                "qualification": merge_script.w8.QUALIFICATION,
+                "provenance": {"parent_id": "base", "merge": {"inputs": args["inputs"]}},
+            }
         if name == "discard_scratch":
             return {}
         if name == "diff_tensors":
@@ -205,8 +218,11 @@ class Merge(Scratch):
             self.exercise(lambda base: base)
 
     def test_client_merge_matches_the_pinned_mergekit_reference(self):
-        reference = json.loads((QUALIFICATION.parent / "crates/worker/src/weight_source/scratch"
-                                / "merge/reference.json").read_text())
+        reference = json.loads(
+            (
+                QUALIFICATION.parent / "crates/worker/src/weight_source/scratch" / "merge/reference.json"
+            ).read_text()
+        )
         base, *inputs = reference["inputs"]
         for name, algorithm in (
             ("task_arithmetic", {"method": "task_arithmetic"}),
@@ -217,7 +233,8 @@ class Merge(Scratch):
             with self.subTest(name):
                 merged = effects.merge_values(base, inputs, [0.5, 2.0], algorithm)
                 np.testing.assert_array_equal(
-                    merged, np.asarray(reference["outputs"][name]["values"], np.float32))
+                    merged, np.asarray(reference["outputs"][name]["values"], np.float32)
+                )
 
 
 class MergeArithmetic(Scratch):
@@ -256,22 +273,44 @@ class Gates(Scratch):
     def test_a_rerun_cannot_reuse_the_old_report(self):
         (self.root / "report.json").write_text('{"status": "passed"}')
         done = subprocess.run(
-            [sys.executable, "-B", QUALIFICATION / "circuit_acceptance.py", "--bins", self.root,
-             "--evidence", self.root, "--pin", self.root], capture_output=True, text=True)
+            [
+                sys.executable,
+                "-B",
+                QUALIFICATION / "circuit_acceptance.py",
+                "--bins",
+                self.root,
+                "--evidence",
+                self.root,
+                "--pin",
+                self.root,
+            ],
+            capture_output=True,
+            text=True,
+        )
         self.assertNotEqual(done.returncode, 0)
         self.assertIn("use a new evidence directory", done.stderr)
 
     def test_gates_survive_python_optimize_mode(self):
         # `python -O` removes assert statements, so no script may gate on one.
-        offenders = [path.name for path in QUALIFICATION.glob("*.py")
-                     if not path.name.startswith("test_") and not path.name.endswith("_test.py")
-                     and any(isinstance(n, ast.Assert) for n in ast.walk(ast.parse(path.read_text())))]
+        offenders = [
+            path.name
+            for path in QUALIFICATION.glob("*.py")
+            if not path.name.startswith("test_")
+            and not path.name.endswith("_test.py")
+            and any(isinstance(n, ast.Assert) for n in ast.walk(ast.parse(path.read_text())))
+        ]
         self.assertEqual(offenders, [])
 
     def test_cleanup_kills_a_child_that_ignores_sigterm(self):
         child = subprocess.Popen(
-            [sys.executable, "-c", "import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
-             "print(flush=True);time.sleep(60)"], stdout=subprocess.PIPE)
+            [
+                sys.executable,
+                "-c",
+                "import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+                "print(flush=True);time.sleep(60)",
+            ],
+            stdout=subprocess.PIPE,
+        )
         self.addCleanup(child.stdout.close)
         child.stdout.readline()
         common.stop(child, 0.2)

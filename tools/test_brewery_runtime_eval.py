@@ -73,8 +73,14 @@ class GgufTests(unittest.TestCase):
         tool.write_text(f"#!{sys.executable}\n{FAKE_LLAMA}")
         tool.chmod(0o700)
         request = {
-            "kind": "generate", "format": "gguf", "model": str(root / "model.gguf"),
-            "threads": 2, "cli": str(tool), "server": str(tool), "prompt": prompt, "max_tokens": 16,
+            "kind": "generate",
+            "format": "gguf",
+            "model": str(root / "model.gguf"),
+            "threads": 2,
+            "cli": str(tool),
+            "server": str(tool),
+            "prompt": prompt,
+            "max_tokens": 16,
         }
         with chdir(root), redirect_stdout(io.StringIO()) as stdout:
             Path("request.json").write_text(json.dumps(request))
@@ -85,8 +91,9 @@ class GgufTests(unittest.TestCase):
         prompt = "/read <not-a-file>"
         root, answer = self.generate(prompt)
         self.assertFalse((root / "prompt.txt").exists(), "interactive CLI path was used")
-        self.assertEqual(json.loads((root / "received.json").read_bytes()),
-                         [{"role": "user", "content": prompt}])
+        self.assertEqual(
+            json.loads((root / "received.json").read_bytes()), [{"role": "user", "content": prompt}]
+        )
         self.assertEqual(answer, "structured reply")
 
     def test_multiline_prompt_is_not_in_reply(self):
@@ -151,8 +158,13 @@ class AnswerTests(unittest.TestCase):
         tool = root / "fake-llama"
         tool.write_text(f"#!{sys.executable}\n{FAKE_SERVER}")
         tool.chmod(0o700)
-        request = {"format": "gguf", "model": str(root / "model.gguf"), "threads": 2,
-                   "server": str(tool), **request}
+        request = {
+            "format": "gguf",
+            "model": str(root / "model.gguf"),
+            "threads": 2,
+            "server": str(tool),
+            **request,
+        }
         with chdir(root), redirect_stdout(io.StringIO()) as stdout:
             Path("request.json").write_text(json.dumps(request))
             runtime.main()
@@ -165,24 +177,39 @@ class AnswerTests(unittest.TestCase):
         return json.loads((root / "result.json").read_bytes()), calls
 
     def test_answers_keep_exact_token_ids_and_greedy_settings(self):
-        rows, calls = self.run_helper({
-            "kind": "answers", "slots": 2, "cap": 64,
-            "prompts": [{"system": "be terse", "user": "one"}, {"system": "", "user": "long two"}],
-        })
+        rows, calls = self.run_helper(
+            {
+                "kind": "answers",
+                "slots": 2,
+                "cap": 64,
+                "prompts": [{"system": "be terse", "user": "one"}, {"system": "", "user": "long two"}],
+            }
+        )
         self.assertEqual([r["finish"] for r in rows], ["stop", "length"])
         self.assertEqual(rows[0]["prompt_ids"], [1] + list("<s>one<think>\n".encode()))
         self.assertEqual(rows[0]["completion_ids"], [7, 8, 9])
         self.assertEqual(rows[0]["text"], "plan</think>answer")
         self.assertEqual(rows[0]["prompt"], "<s>one<think>\n")
         templates = [c["body"] for c in calls if c["path"] == "/apply-template"]
-        self.assertIn([{"role": "system", "content": "be terse"}, {"role": "user", "content": "one"}],
-                      [t["messages"] for t in templates])
+        self.assertIn(
+            [{"role": "system", "content": "be terse"}, {"role": "user", "content": "one"}],
+            [t["messages"] for t in templates],
+        )
         self.assertTrue(all(t["chat_template_kwargs"] == {"enable_thinking": True} for t in templates))
         sent = next(c["body"] for c in calls if c["path"] == "/completion")
-        self.assertEqual((sent["temperature"], sent["seed"], sent["repeat_penalty"], sent["repeat_last_n"],
-                          sent["n_predict"], sent["cache_prompt"], sent["return_tokens"]),
-                         # The pinned server refuses -1: the window is the whole slot context.
-                         (0, 17, 1.1, 64 + 4096, 64, False, True))
+        self.assertEqual(
+            (
+                sent["temperature"],
+                sent["seed"],
+                sent["repeat_penalty"],
+                sent["repeat_last_n"],
+                sent["n_predict"],
+                sent["cache_prompt"],
+                sent["return_tokens"],
+            ),
+            # The pinned server refuses -1: the window is the whole slot context.
+            (0, 17, 1.1, 64 + 4096, 64, False, True),
+        )
         argv = calls[0]["argv"]
         self.assertEqual(argv[argv.index("--parallel") + 1], "2")
         self.assertEqual(argv[argv.index("-c") + 1], str(2 * (64 + 4096)))
@@ -193,13 +220,25 @@ class AnswerTests(unittest.TestCase):
         judge = {"kind": "chat", "requests": [[{"role": "user", "content": "data"}]], "max_tokens": 8}
         for request in (answer, judge):
             argv = self.run_helper(dict(request, device="ROCm0"))[1][0]["argv"]
-            for flag, value in (("-ngl", "999"), ("-fa", "on"), ("--device", "ROCm0"), ("--fit", "off"),
-                                ("-lv", "4")):
+            for flag, value in (
+                ("-ngl", "999"),
+                ("-fa", "on"),
+                ("--device", "ROCm0"),
+                ("--fit", "off"),
+                ("-lv", "4"),
+            ):
                 self.assertEqual(argv[argv.index(flag) + 1], value, flag)
             self.assertNotIn("--log-disable", argv)
             # What the server itself reported, not what was asked for.
-            self.assertEqual(self.receipt, {"protocol": 3, "device": "ROCm0", "layers": [29, 29],
-                                            "buffers": [["CPU_Mapped", 21267.73], ["ROCm0", 35935.5]]})
+            self.assertEqual(
+                self.receipt,
+                {
+                    "protocol": 3,
+                    "device": "ROCm0",
+                    "layers": [29, 29],
+                    "buffers": [["CPU_Mapped", 21267.73], ["ROCm0", 35935.5]],
+                },
+            )
             argv = self.run_helper(dict(request, device=None))[1][0]["argv"]
             self.assertEqual(argv[argv.index("-ngl") + 1], "0")
             self.assertNotIn("--device", argv)
@@ -217,13 +256,20 @@ class AnswerTests(unittest.TestCase):
         self.assertNotIn("tools", calls[0]["body"])
 
     def test_judge_slots_share_the_rubric_cache_and_count_the_replies(self):
-        chats = [[{"role": "system", "content": "rubric"}, {"role": "user", "content": str(i)}]
-                 for i in range(3)]
+        chats = [
+            [{"role": "system", "content": "rubric"}, {"role": "user", "content": str(i)}] for i in range(3)
+        ]
         rows, calls = self.run_helper({"kind": "chat", "slots": 2, "requests": chats, "max_tokens": 128})
         self.assertEqual(rows, ["judge reply"] * 3)
         self.assertEqual(self.counts, {"done": 3})
-        self.assertTrue(all(c["body"]["cache_prompt"] is True and c["body"]["max_tokens"] == 128
-                            and c["body"]["temperature"] == 0 for c in calls))
+        self.assertTrue(
+            all(
+                c["body"]["cache_prompt"] is True
+                and c["body"]["max_tokens"] == 128
+                and c["body"]["temperature"] == 0
+                for c in calls
+            )
+        )
         argv = calls[0]["argv"]
         # Each slot keeps the whole judge context, and no prompt is copied to more RAM.
         for flag, value in (("-c", "65536"), ("--parallel", "2"), ("--cache-ram", "0")):
@@ -232,12 +278,26 @@ class AnswerTests(unittest.TestCase):
     def test_a_failure_does_not_print_the_text(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            (root / "request.json").write_text(json.dumps({
-                "kind": "chat", "format": "gguf", "model": "m", "threads": 1,
-                "server": "/secret-text-that-must-not-print", "requests": [], "max_tokens": 1}))
+            (root / "request.json").write_text(
+                json.dumps(
+                    {
+                        "kind": "chat",
+                        "format": "gguf",
+                        "model": "m",
+                        "threads": 1,
+                        "server": "/secret-text-that-must-not-print",
+                        "requests": [],
+                        "max_tokens": 1,
+                    }
+                )
+            )
             done = subprocess.run(
-                [sys.executable, "-I", "-B", "-S", runtime.__file__], cwd=root, capture_output=True,
-                env={"BREWERY_OFFLINE_PYTHON_STDLIB": sysconfig.get_path("stdlib")}, text=True)
+                [sys.executable, "-I", "-B", "-S", runtime.__file__],
+                cwd=root,
+                capture_output=True,
+                env={"BREWERY_OFFLINE_PYTHON_STDLIB": sysconfig.get_path("stdlib")},
+                text=True,
+            )
         self.assertNotEqual(done.returncode, 0)
         self.assertNotIn("secret-text", done.stdout + done.stderr)
 
@@ -270,9 +330,14 @@ class InstalledRuntimeTests(unittest.TestCase):
                     out.write(f"{path.relative_to(site)},sha256={digest.decode()},{len(data)}\n")
                 out.write(f"{record.relative_to(site)},,\n")
             sha = hashlib.sha256(record.read_bytes()).hexdigest()
-            manifest = json.dumps({info.name: sha, "pyvenv.cfg":
-                hashlib.sha256((venv / "pyvenv.cfg").read_bytes()).hexdigest()},
-                sort_keys=True, separators=(",", ":")).encode()
+            manifest = json.dumps(
+                {
+                    info.name: sha,
+                    "pyvenv.cfg": hashlib.sha256((venv / "pyvenv.cfg").read_bytes()).hexdigest(),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
             entry = package / "__init__.py"
             entry.write_bytes(b"fixture = None\n")
             pin = hashlib.sha256(manifest).hexdigest()
@@ -289,11 +354,17 @@ class HfGenerationTests(unittest.TestCase):
             snapshot = root / "model"
             snapshot.mkdir()
             for name, value in {
-                "config.json": {"model_type": "qwen4_moe",
-                                "architectures": ["Qwen4MoeForConditionalGeneration"]},
+                "config.json": {
+                    "model_type": "qwen4_moe",
+                    "architectures": ["Qwen4MoeForConditionalGeneration"],
+                },
                 "model.safetensors.index.json": {"weight_map": {"weight": "model-1.safetensors"}},
-                "generation_config.json": {"num_beams": 4, "repetition_penalty": 1.6,
-                                           "bad_words_ids": [[70]], "eos_token_id": 70},
+                "generation_config.json": {
+                    "num_beams": 4,
+                    "repetition_penalty": 1.6,
+                    "bad_words_ids": [[70]],
+                    "eos_token_id": 70,
+                },
             }.items():
                 (snapshot / name).write_text(json.dumps(value))
             (snapshot / "model-1.safetensors").touch()
@@ -303,23 +374,30 @@ class HfGenerationTests(unittest.TestCase):
                 def from_pretrained(cls, path, generation_config=None, **kwargs):
                     model = cls()
                     checkpoint = json.loads((path / "generation_config.json").read_text())
-                    model.defaults = (vars(generation_config) if generation_config is not None
-                                      else checkpoint)
+                    model.defaults = vars(generation_config) if generation_config is not None else checkpoint
                     return model, {}
 
                 def eval(self):
                     pass
 
                 def generate(self, *, generation_config=None, **kwargs):
-                    settings = self.defaults | {
-                        name: value for name, value in vars(generation_config or SimpleNamespace()).items()
-                        if value is not None
-                    } | kwargs
-                    compliant = (settings.get("num_beams") == 1 and settings.get("do_sample") is False
-                                 and settings.get("bad_words_ids") is None
-                                 and settings.get("repetition_penalty") == 1.0
-                                 and settings.get("eos_token_id") == [248044, 248046]
-                                 and settings.get("max_new_tokens") == 7)
+                    settings = (
+                        self.defaults
+                        | {
+                            name: value
+                            for name, value in vars(generation_config or SimpleNamespace()).items()
+                            if value is not None
+                        }
+                        | kwargs
+                    )
+                    compliant = (
+                        settings.get("num_beams") == 1
+                        and settings.get("do_sample") is False
+                        and settings.get("bad_words_ids") is None
+                        and settings.get("repetition_penalty") == 1.0
+                        and settings.get("eos_token_id") == [248044, 248046]
+                        and settings.get("max_new_tokens") == 7
+                    )
                     return Output([0, 7 if compliant else 4])
 
             class Output(list):
@@ -339,37 +417,68 @@ class HfGenerationTests(unittest.TestCase):
             transformers.Qwen4MoeForConditionalGeneration = Model
             transformers.GenerationConfig = SimpleNamespace
             transformers.tokenization_python = object()
-            distribution = SimpleNamespace(version="5.27.0.dev0", read_text=lambda name: json.dumps({
-                "url": (root / f"transformers-{runtime.TRANSFORMERS}.tar.gz").as_uri()
-            }))
-            request = {"format": "hf", "kind": "generate", "model": str(snapshot), "threads": 1,
-                       "tokenizer": str(root), "runtime_records_sha256": "a" * 64,
-                       "max_tokens": 7, "prompt": "hello"}
-            with (chdir(root), redirect_stdout(io.StringIO()) as stdout,
-                  patch.object(sys, "version_info", (3, 12, 13)),
-                  patch.object(sys, "executable", str(root / ".venv/bin/python")),
-                  patch.object(sys, "prefix", str(root / ".venv")),
-                  patch.object(sys, "path", sys.path.copy()),
-                  patch.object(sys, "pycache_prefix", None),
-                  patch.dict(os.environ, {
-                      "BREWERY_OFFLINE_PYTHON_STDLIB": str(Path(os.__file__).parent),
-                      "BREWERY_VERIFIED_HF_PACKAGES": str(root / "packages"),
-                      "BREWERY_VERIFIED_HF_ARCHIVE": str(root / f"transformers-{runtime.TRANSFORMERS}.tar.gz"),
-                  }),
-                  patch.dict(sys.modules, {"torch": torch, "transformers": transformers,
-                                           tokenizer_module.__name__: tokenizer_module}),
-                  patch.object(runtime, "verify"),
-                  patch.object(importlib.metadata, "distribution", return_value=distribution),
-                  patch.object(importlib.metadata, "version", return_value="0.14.0")):
+            distribution = SimpleNamespace(
+                version="5.27.0.dev0",
+                read_text=lambda name: json.dumps(
+                    {"url": (root / f"transformers-{runtime.TRANSFORMERS}.tar.gz").as_uri()}
+                ),
+            )
+            request = {
+                "format": "hf",
+                "kind": "generate",
+                "model": str(snapshot),
+                "threads": 1,
+                "tokenizer": str(root),
+                "runtime_records_sha256": "a" * 64,
+                "max_tokens": 7,
+                "prompt": "hello",
+            }
+            with (
+                chdir(root),
+                redirect_stdout(io.StringIO()) as stdout,
+                patch.object(sys, "version_info", (3, 12, 13)),
+                patch.object(sys, "executable", str(root / ".venv/bin/python")),
+                patch.object(sys, "prefix", str(root / ".venv")),
+                patch.object(sys, "path", sys.path.copy()),
+                patch.object(sys, "pycache_prefix", None),
+                patch.dict(
+                    os.environ,
+                    {
+                        "BREWERY_OFFLINE_PYTHON_STDLIB": str(Path(os.__file__).parent),
+                        "BREWERY_VERIFIED_HF_PACKAGES": str(root / "packages"),
+                        "BREWERY_VERIFIED_HF_ARCHIVE": str(
+                            root / f"transformers-{runtime.TRANSFORMERS}.tar.gz"
+                        ),
+                    },
+                ),
+                patch.dict(
+                    sys.modules,
+                    {
+                        "torch": torch,
+                        "transformers": transformers,
+                        tokenizer_module.__name__: tokenizer_module,
+                    },
+                ),
+                patch.object(runtime, "verify"),
+                patch.object(importlib.metadata, "distribution", return_value=distribution),
+                patch.object(importlib.metadata, "version", return_value="0.14.0"),
+            ):
                 Path("request.json").write_text(json.dumps(request))
                 runtime.main()
             receipt = json.loads(stdout.getvalue())
             self.assertEqual(receipt["text"], "greedy")
-            self.assertEqual(receipt["generation_config"], {
-                "do_sample": False, "num_beams": 1, "max_new_tokens": 7,
-                "eos_token_id": [248044, 248046], "pad_token_id": 248044,
-                "repetition_penalty": 1.0, "bad_words_ids": None,
-            })
+            self.assertEqual(
+                receipt["generation_config"],
+                {
+                    "do_sample": False,
+                    "num_beams": 1,
+                    "max_new_tokens": 7,
+                    "eos_token_id": [248044, 248046],
+                    "pad_token_id": 248044,
+                    "repetition_penalty": 1.0,
+                    "bad_words_ids": None,
+                },
+            )
 
 
 if __name__ == "__main__":

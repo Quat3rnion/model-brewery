@@ -1,4 +1,5 @@
 """The rotation parity script against small repositories held in memory."""
+
 import json
 import struct
 import unittest
@@ -29,9 +30,7 @@ def checkpoint(fused, shared):
     return repo(
         {
             "config.json": json.dumps({"text_config": {"num_experts": 2}}).encode(),
-            "model.safetensors.index.json": json.dumps(
-                {"weight_map": {FUSED: "m", SHARED: "m"}}
-            ).encode(),
+            "model.safetensors.index.json": json.dumps({"weight_map": {FUSED: "m", SHARED: "m"}}).encode(),
             "m": struct.pack("<Q", len(header)) + header + struct.pack("<14H", *fused, *shared),
         }
     )

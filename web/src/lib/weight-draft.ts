@@ -7,10 +7,18 @@ export interface DraftEdit extends Edit {
 }
 
 /** The edit that a proposal sends. The worker rounds the typed number and reports both values. */
-export const requestedEdit = ({ tensor, index, op, value, requested }: DraftEdit): Edit => ({ tensor, index, op, value: requested ?? value });
+export const requestedEdit = ({ tensor, index, op, value, requested }: DraftEdit): Edit => ({
+  tensor,
+  index,
+  op,
+  value: requested ?? value,
+});
 
 /** Put the edits of a failed proposal back. Newer edits of the same cells stay. Returns the number restored. */
-export function restoreDraftEdits(draft: Map<string, DraftEdit>, edits: readonly DraftEdit[]): number {
+export function restoreDraftEdits(
+  draft: Map<string, DraftEdit>,
+  edits: readonly DraftEdit[],
+): number {
   let restored = 0;
   for (const edit of edits) {
     if (draft.size >= MAX_EDITS) break;
@@ -21,7 +29,8 @@ export function restoreDraftEdits(draft: Map<string, DraftEdit>, edits: readonly
   return restored;
 }
 
-export const editKey = ({ tensor, index }: Pick<Edit, 'tensor' | 'index'>) => `${tensor}|${index.join(',')}`;
+export const editKey = ({ tensor, index }: Pick<Edit, 'tensor' | 'index'>) =>
+  `${tensor}|${index.join(',')}`;
 
 /** Add typed edits as a group, or leave the draft unchanged. */
 export function addDraftEdits(draft: Map<string, DraftEdit>, edits: Edit[]): string | null {
@@ -29,17 +38,30 @@ export function addDraftEdits(draft: Map<string, DraftEdit>, edits: Edit[]): str
   if (new Set(keys).size !== keys.length || keys.some((key) => draft.has(key))) {
     return 'A tensor and coordinate can appear only once. Remove the duplicate edit first.';
   }
-  if (draft.size + edits.length > MAX_EDITS) return `Use at most ${MAX_EDITS} edits in one proposal.`;
+  if (draft.size + edits.length > MAX_EDITS)
+    return `Use at most ${MAX_EDITS} edits in one proposal.`;
   edits.forEach((edit, i) => draft.set(keys[i], edit));
   return null;
 }
 
-export interface CellChange { index: number[]; before: number; /** Null: the tensor type cannot store the value. */ after: number | null; typed?: number }
+export interface CellChange {
+  index: number[];
+  before: number;
+  /** Null: the tensor type cannot store the value. */ after: number | null;
+  typed?: number;
+}
 
 /** Check a bulk change before it starts. A change that does not fit must not change any cell. */
-export function planChanges(draft: ReadonlyMap<string, DraftEdit>, tensor: string, cells: readonly CellChange[]) {
+export function planChanges(
+  draft: ReadonlyMap<string, DraftEdit>,
+  tensor: string,
+  cells: readonly CellChange[],
+) {
   const changes: (CellChange & { after: number })[] = [];
-  let range = 0, text = 0, added = 0, freed = 0;
+  let range = 0,
+    text = 0,
+    added = 0,
+    freed = 0;
   for (const { after, ...cell } of cells) {
     const current = draft.get(editKey({ tensor, index: cell.index }));
     if (current && !current.observed) text++;

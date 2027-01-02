@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Test QSA dispatch and Library publication with synthetic artifacts, not a GPU."""
+
 import argparse
 import hashlib
 import json
@@ -15,7 +16,7 @@ import urllib.request
 
 from acceptance_common import clean_env, require, stop
 
-TRAINER = r'''
+TRAINER = r"""
 import argparse
 import fcntl
 import hashlib
@@ -85,7 +86,7 @@ with (args.output_dir / "qsa-indexers.safetensors").open("wb") as stream:
     stream.write(struct.pack("<Q", len(data)))
     stream.write(data)
     stream.truncate(stream.tell() + offset)
-'''
+"""
 
 
 def write_json(path, data):
@@ -104,27 +105,45 @@ def smoke(root, bins, queue):
     trainer.write_text(TRAINER)
     worker_state = root / "worker-state"
     config = root / "worker.json"
-    write_json(config, {
-        "root": str(worker_state),
-        "engine": str(bins / "brewery-engine"),
-        "source_roots": [str(source.parent)],
-        "engine_env": {"RESOURCE_QUEUE_DIR": str(root / "queue"),
-                       "GPU_FLOCK": str(root / "gpu.lock")},
-        "qsa_training": {"python": sys.executable, "trainer": str(trainer), "gpu_queue": queue},
-    })
+    write_json(
+        config,
+        {
+            "root": str(worker_state),
+            "engine": str(bins / "brewery-engine"),
+            "source_roots": [str(source.parent)],
+            "engine_env": {"RESOURCE_QUEUE_DIR": str(root / "queue"), "GPU_FLOCK": str(root / "gpu.lock")},
+            "qsa_training": {"python": sys.executable, "trainer": str(trainer), "gpu_queue": queue},
+        },
+    )
     dispatch = root / "dispatch.json"
-    write_json(dispatch, {"hosts": {"fixture": {
-        "local": True, "worker": str(bins / "brewery-worker"), "config": str(config),
-        "capabilities": {"qsa_train": True},
-    }}})
+    write_json(
+        dispatch,
+        {
+            "hosts": {
+                "fixture": {
+                    "local": True,
+                    "worker": str(bins / "brewery-worker"),
+                    "config": str(config),
+                    "capabilities": {"qsa_train": True},
+                }
+            }
+        },
+    )
     dist = root / "web"
     dist.mkdir()
     app = subprocess.Popen(
         [bins / "brewery"],
-        env=clean_env(root, BREWERY_LISTEN="127.0.0.1:0", BREWERY_DATA=root / "state",
-                      BREWERY_WEB_DIST=dist, BREWERY_DISPATCH=bins / "brewery-dispatch",
-                      BREWERY_DISPATCH_CONFIG=dispatch, BREWERY_POLL_MS="25"),
-        stdout=subprocess.PIPE, text=True,
+        env=clean_env(
+            root,
+            BREWERY_LISTEN="127.0.0.1:0",
+            BREWERY_DATA=root / "state",
+            BREWERY_WEB_DIST=dist,
+            BREWERY_DISPATCH=bins / "brewery-dispatch",
+            BREWERY_DISPATCH_CONFIG=dispatch,
+            BREWERY_POLL_MS="25",
+        ),
+        stdout=subprocess.PIPE,
+        text=True,
     )
     try:
         with selectors.DefaultSelector() as selector:
@@ -136,7 +155,8 @@ def smoke(root, bins, queue):
 
         def request(path, data=None):
             req = urllib.request.Request(
-                url + path, data=json.dumps(data).encode() if data is not None else None,
+                url + path,
+                data=json.dumps(data).encode() if data is not None else None,
                 headers={"Content-Type": "application/json", "Brewery-Allow-Duplicate": "1"},
             )
             with urllib.request.urlopen(req, timeout=5) as response:
@@ -159,9 +179,11 @@ def smoke(root, bins, queue):
             raise AssertionError(f"job did not finish: {job_id}")
 
         teacher = register(source, "hf")
-        body = {"kind": "qsa_train", "input_ids": [teacher, register(train, "qsa-corpus"),
-                                                  register(heldout, "qsa-corpus")],
-                "options": {"steps": 1, "seq_len": 8, "seed": 42, "lr": 0.001}}
+        body = {
+            "kind": "qsa_train",
+            "input_ids": [teacher, register(train, "qsa-corpus"), register(heldout, "qsa-corpus")],
+            "options": {"steps": 1, "seq_len": 8, "seed": 42, "lr": 0.001},
+        }
         completed = run_job()
         if completed["state"] != "succeeded":
             for log in (worker_state / "jobs" / completed["id"]).glob("*.log"):

@@ -123,8 +123,11 @@ export function canCloneJob(kind: string): boolean {
 /** Collapse sorted integer lists like [0, 1, 2, 3, 8] into "0-3, 8". */
 export function formatIndexList(values: unknown): string | undefined {
   if (!Array.isArray(values)) return undefined;
-  const nums = [...new Set(values.filter((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0))]
-    .sort((a, b) => a - b);
+  const nums = [
+    ...new Set(
+      values.filter((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0),
+    ),
+  ].sort((a, b) => a - b);
   if (!nums.length) return '';
   const ranges: string[] = [];
   let start = nums[0];
@@ -159,7 +162,8 @@ function concreteHost(job: JobSummary): string | undefined {
 export function prefillFromJob(job: JobSummary | JobDetail): JobPrefill | null {
   if (!canCloneJob(job.kind)) return null;
   const opts = obj(job.options) ?? {};
-  const promptText = 'prompt_text' in job && typeof job.prompt_text === 'string' ? job.prompt_text : undefined;
+  const promptText =
+    'prompt_text' in job && typeof job.prompt_text === 'string' ? job.prompt_text : undefined;
   const host = concreteHost(job);
 
   if (job.kind === 'compare') {
@@ -188,26 +192,38 @@ export function prefillFromJob(job: JobSummary | JobDetail): JobPrefill | null {
   if (job.kind === 'trace') {
     const promptsRaw = Array.isArray(opts.prompts)
       ? opts.prompts.filter((p): p is string => typeof p === 'string')
-      : promptText !== undefined ? [promptText] : undefined;
+      : promptText !== undefined
+        ? [promptText]
+        : undefined;
     const rolesRaw = Array.isArray(opts.roles)
       ? opts.roles.filter((r): r is TraceRole => typeof r === 'string' && VALID_TRACE_ROLES.has(r))
       : undefined;
-    const byteCap = typeof opts.byte_cap === 'number' && Number.isFinite(opts.byte_cap) && opts.byte_cap > 0
-      ? Number((opts.byte_cap / MIB).toFixed(3))
-      : null;
+    const byteCap =
+      typeof opts.byte_cap === 'number' && Number.isFinite(opts.byte_cap) && opts.byte_cap > 0
+        ? Number((opts.byte_cap / MIB).toFixed(3))
+        : null;
     const artifact = obj(opts.intervention_artifact);
     const patchesRaw = Array.isArray(opts.activation_patches)
       ? opts.activation_patches.flatMap((raw): PatchForm[] => {
           const p = obj(raw);
           if (!p || typeof p.source_job_id !== 'string') return [];
-          const role = typeof p.role === 'string' && VALID_PATCH_ROLES.has(p.role) ? (p.role as TraceRole) : 'l_out';
-          const prompt = typeof p.source_prompt === 'number' && Number.isInteger(p.source_prompt) ? p.source_prompt + 1 : 1;
-          const layer = typeof p.layer === 'number' && Number.isInteger(p.layer) ? String(p.layer) : '0';
+          const role =
+            typeof p.role === 'string' && VALID_PATCH_ROLES.has(p.role)
+              ? (p.role as TraceRole)
+              : 'l_out';
+          const prompt =
+            typeof p.source_prompt === 'number' && Number.isInteger(p.source_prompt)
+              ? p.source_prompt + 1
+              : 1;
+          const layer =
+            typeof p.layer === 'number' && Number.isInteger(p.layer) ? String(p.layer) : '0';
           const positions = formatIndexList(p.positions) ?? '0';
           return [{ source: p.source_job_id, prompt, layer, role, positions }];
         })
       : undefined;
-    const interventions = Array.isArray(opts.interventions) ? opts.interventions.map(obj).filter((x): x is Record<string, unknown> => !!x) : [];
+    const interventions = Array.isArray(opts.interventions)
+      ? opts.interventions.map(obj).filter((x): x is Record<string, unknown> => !!x)
+      : [];
     const zeroExpert = interventions.find((x) => x.op === 'zero_expert');
     return {
       target: 'trace',
@@ -235,7 +251,12 @@ export function prefillFromJob(job: JobSummary | JobDetail): JobPrefill | null {
     const extras: Partial<Record<(typeof EXTRA_INPUT_KINDS)[number], string>> = {};
     for (const k of EXTRA_INPUT_KINDS) {
       const idx = opts[k];
-      if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0 && idx < job.input_ids.length) {
+      if (
+        typeof idx === 'number' &&
+        Number.isInteger(idx) &&
+        idx >= 0 &&
+        idx < job.input_ids.length
+      ) {
         extras[k] = job.input_ids[idx];
       }
     }
@@ -327,12 +348,18 @@ export function prefillFromJob(job: JobSummary | JobDetail): JobPrefill | null {
 
 export function prefillHash(prefill: JobPrefill): string {
   switch (prefill.target) {
-    case 'compare': return '#/compare';
-    case 'trace': return '#/trace';
-    case 'convert': return prefill.mode === 'gguf' ? '#/convert?format=gguf' : '#/convert';
-    case 'evaluate': return '#/evaluate';
-    case 'benchmarks': return '#/benchmarks';
-    case 'transfers': return '#/transfers';
+    case 'compare':
+      return '#/compare';
+    case 'trace':
+      return '#/trace';
+    case 'convert':
+      return prefill.mode === 'gguf' ? '#/convert?format=gguf' : '#/convert';
+    case 'evaluate':
+      return '#/evaluate';
+    case 'benchmarks':
+      return '#/benchmarks';
+    case 'transfers':
+      return '#/transfers';
   }
 }
 
@@ -346,9 +373,15 @@ export function quickActionsForModel(model: Model): ModelQuickAction[] {
   if (model.available === false) return [];
   const actions: ModelQuickAction[] = [];
   if (CONVERT_SOURCE_KINDS.has(model.kind)) {
-    actions.push({ label: 'Convert', prefill: { target: 'convert', mode: 'hgn', source: model.id } });
+    actions.push({
+      label: 'Convert',
+      prefill: { target: 'convert', mode: 'hgn', source: model.id },
+    });
   } else if (model.kind === 'safetensors') {
-    actions.push({ label: 'Convert', prefill: { target: 'convert', mode: 'gguf', source: model.id } });
+    actions.push({
+      label: 'Convert',
+      prefill: { target: 'convert', mode: 'gguf', source: model.id },
+    });
   }
   if (TRACE_MODEL_KINDS.has(model.kind)) {
     actions.push({ label: 'Trace', prefill: { target: 'trace', model: model.id } });
@@ -357,7 +390,10 @@ export function quickActionsForModel(model: Model): ModelQuickAction[] {
     actions.push({ label: 'Compare', prefill: { target: 'compare', a: model.id } });
   }
   if (BUNDLE_KINDS.has(model.kind)) {
-    actions.push({ label: 'Evaluate', prefill: { target: 'evaluate', section: 'evaluate', bundle: model.id } });
+    actions.push({
+      label: 'Evaluate',
+      prefill: { target: 'evaluate', section: 'evaluate', bundle: model.id },
+    });
   }
   if (model.host !== 'backend-hf') {
     actions.push({ label: 'Transfer', prefill: { target: 'transfers', inputIds: [model.id] } });

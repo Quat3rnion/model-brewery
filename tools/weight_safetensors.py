@@ -31,9 +31,22 @@ CHUNK = 1 << 20
 OPEN_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 OPEN_FILE = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 WIDTHS = {
-    "BOOL": 1, "U8": 1, "I8": 1, "F8_E5M2": 1, "F8_E4M3": 1, "F8_E8M0": 1,
-    "U16": 2, "I16": 2, "F16": 2, "BF16": 2,
-    "U32": 4, "I32": 4, "F32": 4, "U64": 8, "I64": 8, "F64": 8,
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "F8_E8M0": 1,
+    "U16": 2,
+    "I16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "U32": 4,
+    "I32": 4,
+    "F32": 4,
+    "U64": 8,
+    "I64": 8,
+    "F64": 8,
 }
 
 
@@ -43,9 +56,12 @@ def need(test, message):
 
 
 def pathsafe(name):
-    return (isinstance(name, str) and len(name.encode("utf-8")) <= 4096
-            and all(c.isprintable() and c != "\\" for c in name)
-            and all(p not in ("", ".", "..") for p in name.split("/")))
+    return (
+        isinstance(name, str)
+        and len(name.encode("utf-8")) <= 4096
+        and all(c.isprintable() and c != "\\" for c in name)
+        and all(p not in ("", ".", "..") for p in name.split("/"))
+    )
 
 
 def tensor_name(name):
@@ -87,8 +103,9 @@ def check_verity(fd):
     # ordinary SHA-256, which is distinct from the measured verity root.
     output = bytearray(struct.pack("=HH32s", 0, 32, b""))
     fcntl.ioctl(fd, 0xC0046686, output, True)
-    need(struct.unpack_from("=HH", output) == (1, 32),
-         "SafeTensors requires immutable SHA-256 fs-verity proof")
+    need(
+        struct.unpack_from("=HH", output) == (1, 32), "SafeTensors requires immutable SHA-256 fs-verity proof"
+    )
 
 
 def tree_digest(rows):
@@ -140,30 +157,45 @@ class Tensor:
 
 
 def parse_header(read, member, size, budget, *, inspection=False):
-    length, = struct.unpack("<Q", read(0, 8))
-    need(2 <= length <= min(budget if inspection else HEADER, budget, size - 8),
-         "SafeTensors header exceeds bounds")
+    (length,) = struct.unpack("<Q", read(0, 8))
+    need(
+        2 <= length <= min(budget if inspection else HEADER, budget, size - 8),
+        "SafeTensors header exceeds bounds",
+    )
     raw = read(8, length)
     need(raw.startswith(b"{") and raw.endswith((b"}", b" ")), "invalid SafeTensors header")
     header = parse_json(raw)
     need(isinstance(header, dict), "invalid SafeTensors header object")
     meta = header.pop("__metadata__", {})
-    need(isinstance(meta, dict) and all(isinstance(v, str) for v in meta.values()),
-         "invalid SafeTensors __metadata__")
+    need(
+        isinstance(meta, dict) and all(isinstance(v, str) for v in meta.values()),
+        "invalid SafeTensors __metadata__",
+    )
     need(0 < len(header) <= MAX_TENSORS, "invalid SafeTensors tensor count")
     result, ranges = {}, []
     for name, entry in header.items():
-        need((0 < len(name.encode()) <= 4096 and name.isprintable()) if inspection
-             else tensor_name(name), "invalid SafeTensors tensor name")
-        need(isinstance(entry, dict) and set(entry) == {"dtype", "shape", "data_offsets"},
-             "invalid SafeTensors tensor fields")
+        need(
+            (0 < len(name.encode()) <= 4096 and name.isprintable()) if inspection else tensor_name(name),
+            "invalid SafeTensors tensor name",
+        )
+        need(
+            isinstance(entry, dict) and set(entry) == {"dtype", "shape", "data_offsets"},
+            "invalid SafeTensors tensor fields",
+        )
         dtype, shape, offsets = entry["dtype"], entry["shape"], entry["data_offsets"]
         need(isinstance(dtype, str) and dtype in WIDTHS, "unsupported SafeTensors dtype layout")
-        need(isinstance(shape, list) and len(shape) <= (32 if inspection else 8) and
-             all(type(n) is int and 0 <= n <= MAX_BYTES for n in shape), "invalid SafeTensors shape")
-        need(isinstance(offsets, list) and len(offsets) == 2 and
-             all(type(n) is int and 0 <= n <= size - 8 - length for n in offsets),
-             "invalid SafeTensors offsets")
+        need(
+            isinstance(shape, list)
+            and len(shape) <= (32 if inspection else 8)
+            and all(type(n) is int and 0 <= n <= MAX_BYTES for n in shape),
+            "invalid SafeTensors shape",
+        )
+        need(
+            isinstance(offsets, list)
+            and len(offsets) == 2
+            and all(type(n) is int and 0 <= n <= size - 8 - length for n in offsets),
+            "invalid SafeTensors offsets",
+        )
         start, end = offsets
         need(end - start == math.prod(shape) * WIDTHS[dtype], "SafeTensors payload size mismatch")
         ranges.append((start, end))
@@ -179,9 +211,14 @@ def parse_header(read, member, size, budget, *, inspection=False):
 def read_manifest(path):
     with open_path(path, OPEN_FILE) as fd:
         meta = os.fstat(fd)
-        need(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == os.geteuid()
-             and meta.st_mode & 0o077 == 0 and 0 < meta.st_size <= MANIFEST,
-             "expected a private source manifest file")
+        need(
+            stat.S_ISREG(meta.st_mode)
+            and meta.st_nlink == 1
+            and meta.st_uid == os.geteuid()
+            and meta.st_mode & 0o077 == 0
+            and 0 < meta.st_size <= MANIFEST,
+            "expected a private source manifest file",
+        )
         raw = read_at(fd, 0, meta.st_size)
         need(stamp(meta) == stamp(os.fstat(fd)), "source manifest changed during read")
     rows = parse_json(raw)
@@ -190,21 +227,34 @@ def read_manifest(path):
     previous = ""
     for row in rows:
         fields = {"path", "bytes", "sha256"}
-        need(isinstance(row, dict) and set(row) in (
-            fields, fields | {"device", "inode"}, fields | {"chunk_sha256"}),
-            "invalid source manifest entry")
+        need(
+            isinstance(row, dict)
+            and set(row) in (fields, fields | {"device", "inode"}, fields | {"chunk_sha256"}),
+            "invalid source manifest entry",
+        )
         name, length, sha = row["path"], row["bytes"], row["sha256"]
-        need(pathsafe(name) and name > previous and type(length) is int and 0 <= length <= MAX_BYTES
-             and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha),
-             "invalid or unsorted source manifest entry")
+        need(
+            pathsafe(name)
+            and name > previous
+            and type(length) is int
+            and 0 <= length <= MAX_BYTES
+            and isinstance(sha, str)
+            and re.fullmatch(r"[0-9a-f]{64}", sha),
+            "invalid or unsorted source manifest entry",
+        )
         if "inode" in row:
-            need(all(type(row[k]) is int and row[k] >= 0 for k in ("device", "inode"))
-                 and row["inode"] > 0, "invalid source inode proof")
+            need(
+                all(type(row[k]) is int and row[k] >= 0 for k in ("device", "inode")) and row["inode"] > 0,
+                "invalid source inode proof",
+            )
         if "chunk_sha256" in row:
             chunks = row["chunk_sha256"]
-            need(isinstance(chunks, list) and len(chunks) == (length + CHUNK - 1) // CHUNK
-                 and all(isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h) for h in chunks),
-                 "invalid source chunk SHA-256 list")
+            need(
+                isinstance(chunks, list)
+                and len(chunks) == (length + CHUNK - 1) // CHUNK
+                and all(isinstance(h, str) and re.fullmatch(r"[0-9a-f]{64}", h) for h in chunks),
+                "invalid source chunk SHA-256 list",
+            )
         entries[name] = row
         previous = name
     return entries
@@ -226,8 +276,10 @@ class Files:
                 self._walk(fd, weights=True)
             need(INDEX in self.stat, "missing indexed HF SafeTensors manifest")
         else:
-            need(self.path.suffix == ".safetensors" and stat.S_ISREG(meta.st_mode)
-                 and meta.st_nlink == 1, "expected unlinked standalone .safetensors file")
+            need(
+                self.path.suffix == ".safetensors" and stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1,
+                "expected unlinked standalone .safetensors file",
+            )
             self.stat[self.path.name] = meta
         self.names = sorted(self.stat)
         total = sum(self.stat[n].st_size for n in self.names)
@@ -240,21 +292,27 @@ class Files:
             need(entries.keys() == self.stat.keys(), "source manifest membership differs")
             for name, entry in entries.items():
                 st = self.stat[name]
-                need(st.st_size == entry["bytes"] and
-                     ("inode" not in entry or (st.st_dev, st.st_ino) == (entry["device"], entry["inode"])),
-                     "SafeTensors source size or inode differs from proof")
+                need(
+                    st.st_size == entry["bytes"]
+                    and ("inode" not in entry or (st.st_dev, st.st_ino) == (entry["device"], entry["inode"])),
+                    "SafeTensors source size or inode differs from proof",
+                )
         else:
             entries = {}
         # Chunk hashes are trusted only for manifests issued by the worker
         # from an operator-pinned index bound to the full source identity.
-        self.chunks = {name: entry["chunk_sha256"] for name, entry in entries.items()
-                       if "chunk_sha256" in entry}
+        self.chunks = {
+            name: entry["chunk_sha256"] for name, entry in entries.items() if "chunk_sha256" in entry
+        }
         self._verified_chunk = None
-        unproven = [name for name in self.names
-                    if name not in self.chunks and "inode" not in entries.get(name, {})]
-        need(sum(self.stat[n].st_size for n in unproven) <= UNPROVEN_BYTES,
-              "large SafeTensors source requires operator-verified immutable inode manifest "
-              "or authenticated chunk manifest")
+        unproven = [
+            name for name in self.names if name not in self.chunks and "inode" not in entries.get(name, {})
+        ]
+        need(
+            sum(self.stat[n].st_size for n in unproven) <= UNPROVEN_BYTES,
+            "large SafeTensors source requires operator-verified immutable inode manifest "
+            "or authenticated chunk manifest",
+        )
         self.hashes = {}
         for name in self.names:
             entry = entries.get(name)
@@ -287,25 +345,29 @@ class Files:
                     need(self.entries <= WEIGHT_ENTRIES, "too many indexed HF members")
                 # A weight source ignores compiled Python files at each level
                 # and hidden directories, such as a Hub client cache, at the top.
-                if (weights and entry.is_dir(follow_symlinks=False)
-                        and (entry.name == "__pycache__"
-                             or not prefix and entry.name.startswith("."))):
+                if (
+                    weights
+                    and entry.is_dir(follow_symlinks=False)
+                    and (entry.name == "__pycache__" or not prefix and entry.name.startswith("."))
+                ):
                     continue
-                need(not weights or name.count("/") + entry.is_dir(follow_symlinks=False)
-                     < MEMBER_DEPTH, "indexed HF source folders are too deep")
+                need(
+                    not weights or name.count("/") + entry.is_dir(follow_symlinks=False) < MEMBER_DEPTH,
+                    "indexed HF source folders are too deep",
+                )
                 need(pathsafe(name) and name.count("/") < 32, "unsafe indexed HF member name")
                 st = entry.stat(follow_symlinks=False)
-                need(weights or len(self.stat) + len(self.dirs) < MAX_MEMBERS,
-                     "too many indexed HF members")
+                need(weights or len(self.stat) + len(self.dirs) < MAX_MEMBERS, "too many indexed HF members")
                 if stat.S_ISDIR(st.st_mode):
                     with open_at(fd, [entry.name], OPEN_DIR) as child:
                         need(stamp(st) == stamp(os.fstat(child)), "indexed HF directory changed")
                         self._walk(child, name, weights)
                 else:
-                    need(stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
-                         "indexed HF requires regular files without links")
-                    need(not weights or len(self.stat) < WEIGHT_MEMBERS,
-                         "too many indexed HF members")
+                    need(
+                        stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
+                        "indexed HF requires regular files without links",
+                    )
+                    need(not weights or len(self.stat) < WEIGHT_MEMBERS, "too many indexed HF members")
                     self.stat[name] = st
 
     @contextmanager
@@ -316,8 +378,10 @@ class Files:
             with open_at(root, name.split("/"), OPEN_FILE) as fd:
                 expected = stamp(self.stat[name])
                 current = os.fstat(fd)
-                need(stat.S_ISREG(current.st_mode) and current.st_nlink == 1
-                     and stamp(current) == expected, "SafeTensors input changed before read")
+                need(
+                    stat.S_ISREG(current.st_mode) and current.st_nlink == 1 and stamp(current) == expected,
+                    "SafeTensors input changed before read",
+                )
                 yield fd
                 need(stamp(os.fstat(fd)) == expected, "SafeTensors input changed during read")
 
@@ -341,11 +405,18 @@ class Files:
             need(0 < size <= HEADER, "indexed HF weight map exceeds bounds")
             index = parse_json(self.range(INDEX, 0, size))
             mapping = index.get("weight_map") if isinstance(index, dict) else None
-            need(isinstance(mapping, dict) and 0 < len(mapping) <= MAX_TENSORS,
-                 "invalid indexed HF weight map")
+            need(
+                isinstance(mapping, dict) and 0 < len(mapping) <= MAX_TENSORS, "invalid indexed HF weight map"
+            )
             for name, member in mapping.items():
-                need(tensor_name(name) and pathsafe(member) and member.endswith(".safetensors")
-                     and "/" not in member and member in self.stat, "unsafe indexed shard or tensor")
+                need(
+                    tensor_name(name)
+                    and pathsafe(member)
+                    and member.endswith(".safetensors")
+                    and "/" not in member
+                    and member in self.stat,
+                    "unsafe indexed shard or tensor",
+                )
             shards = sorted(set(mapping.values()))
         else:
             mapping = None
@@ -353,6 +424,7 @@ class Files:
         tensors, total, budget = {}, 0, METADATA - (size if mapping is not None else 0)
         for name in shards:
             with self.open_member(name) as fd:
+
                 def read(offset, count):
                     return self._read_member(fd, name, offset, count)
 
@@ -363,8 +435,10 @@ class Files:
             total += payload
             budget -= length
         if mapping is not None:
-            need(mapping == {name: t.member for name, t in tensors.items()},
-                 "weight map does not match SafeTensors shard headers")
+            need(
+                mapping == {name: t.member for name, t in tensors.items()},
+                "weight map does not match SafeTensors shard headers",
+            )
             meta = index.get("metadata", {})
             need(isinstance(meta, dict), "invalid index metadata")
             if "total_size" in meta:
@@ -372,8 +446,7 @@ class Files:
                 # HF indices may spell an integral byte count with a fractional
                 # JSON representation. The 2 TiB limit is inside the exact
                 # integer range of binary64.
-                need(type(count) in (int, float) and count == total,
-                     "index metadata total_size differs")
+                need(type(count) in (int, float) and count == total, "index metadata total_size differs")
         return tensors
 
     def range(self, member, offset, count):
@@ -395,12 +468,14 @@ class Files:
                 raw = cached[1]
             else:
                 raw = read_at(fd, start, min(CHUNK, size - start))
-                need(hashlib.sha256(raw).hexdigest() == self.chunks[member][block],
-                     f"SafeTensors chunk SHA-256 mismatch: {member} chunk {block}")
+                need(
+                    hashlib.sha256(raw).hexdigest() == self.chunks[member][block],
+                    f"SafeTensors chunk SHA-256 mismatch: {member} chunk {block}",
+                )
                 # Keep only the last verified immutable buffer. Headers and
                 # adjacent tile cells can reuse it without another disk read.
                 self._verified_chunk = (key, raw)
-            pieces.append(raw[max(0, offset - start):end - start])
+            pieces.append(raw[max(0, offset - start) : end - start])
         return b"".join(pieces)
 
     def _write_member(self, name, dest, patches):
@@ -425,8 +500,10 @@ class Files:
                     out.flush()
                     os.fsync(out.fileno())
                     out_fd = out.fileno()
-                    need(os.fstat(out_fd).st_size == size and hash_fd(out_fd, size) == self.hashes[name],
-                         "source changed since verified manifest")
+                    need(
+                        os.fstat(out_fd).st_size == size and hash_fd(out_fd, size) == self.hashes[name],
+                        "source changed since verified manifest",
+                    )
                 else:
                     digest = hashlib.sha256()
                     for offset in range(0, size, CHUNK):
@@ -436,8 +513,10 @@ class Files:
                     need(digest.hexdigest() == self.hashes[name], "source changed since verified manifest")
                     out.flush()
                     os.fsync(out.fileno())
-                    need(os.fstat(out.fileno()).st_size == size,
-                         "SafeTensors output differs from verified copy")
+                    need(
+                        os.fstat(out.fileno()).st_size == size,
+                        "SafeTensors output differs from verified copy",
+                    )
             return self.hashes[name]
 
         digest, changed = hashlib.sha256(), hashlib.sha256()
@@ -459,8 +538,10 @@ class Files:
             out.flush()
             os.fsync(out.fileno())
         with open_path(dest, OPEN_FILE) as fd:
-            need(os.fstat(fd).st_size == size and hash_fd(fd, size) == changed.hexdigest(),
-                 "SafeTensors output differs from verified copy")
+            need(
+                os.fstat(fd).st_size == size and hash_fd(fd, size) == changed.hexdigest(),
+                "SafeTensors output differs from verified copy",
+            )
         return changed.hexdigest()
 
     def publish(self, dest, patches):
@@ -468,16 +549,25 @@ class Files:
         need(not os.path.lexists(dest), "destination already exists")
         with open_path(dest.parent, OPEN_DIR) as parent:
             if self.directory:
-                need(not Path(os.path.abspath(dest)).is_relative_to(Path(os.path.abspath(self.path))),
-                     "destination cannot be inside the source directory")
+                need(
+                    not Path(os.path.abspath(dest)).is_relative_to(Path(os.path.abspath(self.path))),
+                    "destination cannot be inside the source directory",
+                )
             space = os.fstatvfs(parent)
-            need(space.f_bavail * space.f_frsize >= sum(st.st_size for st in self.stat.values()),
-                 "insufficient disk for complete SafeTensors copy")
+            need(
+                space.f_bavail * space.f_frsize >= sum(st.st_size for st in self.stat.values()),
+                "insufficient disk for complete SafeTensors copy",
+            )
         with tempfile.TemporaryDirectory(prefix=".weight-safetensors-", dir=dest.parent) as scratch:
             work = Path(scratch) / "result"
             # Only the folders of members: an empty folder is not copied.
-            folders = sorted({"/".join(parts[:end]) for parts in (n.split("/") for n in self.names)
-                              for end in range(1, len(parts))})
+            folders = sorted(
+                {
+                    "/".join(parts[:end])
+                    for parts in (n.split("/") for n in self.names)
+                    for end in range(1, len(parts))
+                }
+            )
             if self.directory:
                 work.mkdir(mode=0o700)
                 for name in folders:

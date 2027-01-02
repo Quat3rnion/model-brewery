@@ -2,13 +2,21 @@
 // Read-only GETs; the only write is an explicit Save in the editor.
 import { untrack } from 'svelte';
 import { api, ApiError, errorText } from './api';
-import { parseCatalog, parseGgufProfiles, parseProfiles, type Catalog, type SavedGgufProfile, type SavedProfile } from './profiles';
+import {
+  parseCatalog,
+  parseGgufProfiles,
+  parseProfiles,
+  type Catalog,
+  type SavedGgufProfile,
+  type SavedProfile,
+} from './profiles';
 import { parseGgufCatalog, type GgufCatalog } from './gguf';
 
 type Status = 'idle' | 'loading' | 'ok' | 'unavailable' | 'error';
 const TIMEOUT_MS = 20_000;
 
-const failure = (e: unknown): Status => e instanceof ApiError && (e.status === 404 || e.status === 405) ? 'unavailable' : 'error';
+const failure = (e: unknown): Status =>
+  e instanceof ApiError && (e.status === 404 || e.status === 405) ? 'unavailable' : 'error';
 
 export class ProfileStore {
   catalog = $state.raw<Catalog | null>(null);
@@ -32,8 +40,14 @@ export class ProfileStore {
    */
   load(force = false): Promise<void> {
     return untrack(() => {
-      const settled = this.status === 'ok' && ['ok', 'unavailable'].includes(this.ggufStatus) && !this.ggufSavedError;
-      if (!this.#loading && (force || !settled)) this.#loading = this.#read().finally(() => { this.#loading = null; });
+      const settled =
+        this.status === 'ok' &&
+        ['ok', 'unavailable'].includes(this.ggufStatus) &&
+        !this.ggufSavedError;
+      if (!this.#loading && (force || !settled))
+        this.#loading = this.#read().finally(() => {
+          this.#loading = null;
+        });
       return this.#loading ?? Promise.resolve();
     });
   }
@@ -43,7 +57,9 @@ export class ProfileStore {
     if (this.ggufStatus !== 'ok') this.ggufStatus = 'loading';
     const signal = AbortSignal.timeout(TIMEOUT_MS);
     const [catalog, profiles, gguf] = await Promise.allSettled([
-      api.profileCatalog(signal), api.profiles(signal), api.ggufCatalog(signal),
+      api.profileCatalog(signal),
+      api.profiles(signal),
+      api.ggufCatalog(signal),
     ]);
     try {
       if (catalog.status === 'rejected') throw catalog.reason;

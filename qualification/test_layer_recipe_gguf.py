@@ -1,4 +1,5 @@
 """Qualify the source-bound layer recipe CLI with real SafeTensors inputs."""
+
 import hashlib
 import json
 import math
@@ -36,8 +37,7 @@ def sha256(path):
 
 def tree_sha256(directory):
     manifest = "".join(
-        f"{entry.name}\0{entry.stat().st_size}\0{sha256(entry)}\n"
-        for entry in sorted(directory.iterdir())
+        f"{entry.name}\0{entry.stat().st_size}\0{sha256(entry)}\n" for entry in sorted(directory.iterdir())
     )
     return hashlib.sha256(manifest.encode()).hexdigest()
 
@@ -57,6 +57,7 @@ def safetensors(path, tensors):
 def read_gguf(path):
     """Independent GGUF v3 reader for the fixture's four GGML types."""
     with path.open("rb") as f:
+
         def uint(fmt):
             return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
 
@@ -94,7 +95,9 @@ def read_gguf(path):
         start = (f.tell() + alignment - 1) // alignment * alignment
         result = {}
         for name, (shape, dtype, offset) in entries.items():
-            size = math.prod(shape) // 32 * 34 if dtype == 8 else math.prod(shape) * {0: 4, 1: 2, 30: 2}[dtype]
+            size = (
+                math.prod(shape) // 32 * 34 if dtype == 8 else math.prod(shape) * {0: 4, 1: 2, 30: 2}[dtype]
+            )
             f.seek(start + offset)
             payload = f.read(size)
             if len(payload) != size:
@@ -126,7 +129,9 @@ class GgufLayerRecipe(unittest.TestCase):
                 self.add_tensor(f"transformer.h.{layer}.{src}.bias", f"blk.{layer}.{target}.bias", shape[-1:])
             for src, target in NORMS.items():
                 for part in ("weight", "bias"):
-                    self.add_tensor(f"transformer.h.{layer}.{src}.{part}", f"blk.{layer}.{target}.{part}", (32,))
+                    self.add_tensor(
+                        f"transformer.h.{layer}.{src}.{part}", f"blk.{layer}.{target}.{part}", (32,)
+                    )
 
     def add_tensor(self, source, target, shape):
         value = (len(self.tensors) + 1) / 128
@@ -145,12 +150,24 @@ class GgufLayerRecipe(unittest.TestCase):
         assets.mkdir()
         vocab_size = GPT2_VOCAB_SIZE if tokenizer_assets else VOCAB_SIZE
         end_token = vocab_size - 1
-        write_json(assets / "config.json", dict(
-            architectures=["GPT2LMHeadModel"], model_type="gpt2", n_ctx=128, n_positions=128,
-            n_embd=32, n_head=4, n_layer=2, layer_norm_epsilon=1e-5, vocab_size=vocab_size,
-            activation_function="gelu_new", tie_word_embeddings=False,
-            bos_token_id=end_token, eos_token_id=end_token,
-        ))
+        write_json(
+            assets / "config.json",
+            dict(
+                architectures=["GPT2LMHeadModel"],
+                model_type="gpt2",
+                n_ctx=128,
+                n_positions=128,
+                n_embd=32,
+                n_head=4,
+                n_layer=2,
+                layer_norm_epsilon=1e-5,
+                vocab_size=vocab_size,
+                activation_function="gelu_new",
+                tie_word_embeddings=False,
+                bos_token_id=end_token,
+                eos_token_id=end_token,
+            ),
+        )
         if tokenizer_assets:
             # Actual export checks a known tokenizer's encoded token sequence;
             # operand data can stay synthetic but tokenizer bytes cannot.
@@ -158,10 +175,13 @@ class GgufLayerRecipe(unittest.TestCase):
             for asset in ("tokenizer.json", "tokenizer_config.json", "merges.txt", "vocab.json"):
                 shutil.copyfile(tokenizer_assets / asset, assets / asset)
         else:
-            write_json(assets / "tokenizer.json", {
-                "pre_tokenizer": {"type": "ByteLevel"},
-                "model": {"type": "BPE", "vocab": {f"t{i}": i for i in range(vocab_size)}, "merges": []},
-            })
+            write_json(
+                assets / "tokenizer.json",
+                {
+                    "pre_tokenizer": {"type": "ByteLevel"},
+                    "model": {"type": "BPE", "vocab": {f"t{i}": i for i in range(vocab_size)}, "merges": []},
+                },
+            )
             write_json(assets / "tokenizer_config.json", {"tokenizer_class": "GPT2Tokenizer"})
         tensors = self.tensors.copy()
         for name in ("transformer.wte.weight", "lm_head.weight"):
@@ -189,14 +209,22 @@ class GgufLayerRecipe(unittest.TestCase):
         return json.loads(result.stdout)
 
     def write_recipe(self, digest, layers=None):
-        write_json(self.recipe, {
-            "schema": SCHEMA, "source_sha256": digest, "default_type": "BF16",
-            "layers": {"0": "F16", "1": "BF16"} if layers is None else layers,
-        })
+        write_json(
+            self.recipe,
+            {
+                "schema": SCHEMA,
+                "source_sha256": digest,
+                "default_type": "BF16",
+                "layers": {"0": "F16", "1": "BF16"} if layers is None else layers,
+            },
+        )
 
     def assert_types(self, assigned, layer_types=(1, 30)):
-        expected = {f"blk.{layer}.{target}.weight": kind
-                    for layer, kind in enumerate(layer_types) for target, _ in MATRICES.values()}
+        expected = {
+            f"blk.{layer}.{target}.weight": kind
+            for layer, kind in enumerate(layer_types)
+            for target, _ in MATRICES.values()
+        }
         expected.update(dict.fromkeys(self.vectors, 0))
         expected.update({"token_embd.weight": 30, "position_embd.weight": 0, "output.weight": 30})
         self.assertEqual(assigned, expected)
@@ -291,14 +319,19 @@ class GgufLayerRecipe(unittest.TestCase):
                 recipe_digest = sha256(self.recipe)
                 assets_digest = None if indexed else tree_sha256(flags[3])
                 output = self.root / f"export-{indexed}"
-                report = self.checked("export-layer-recipe", flags, "--recipe", self.recipe, "--output", output)
+                report = self.checked(
+                    "export-layer-recipe", flags, "--recipe", self.recipe, "--output", output
+                )
                 destination = output / "model.gguf"
                 self.assertEqual(sha256(destination), report["artifact"]["sha256"])
                 actual = read_gguf(destination)
                 self.assert_types({name: kind for name, (_, kind, _) in actual.items()}, (8, 1))
                 self.assertEqual(
                     report["gguf_inventory"],
-                    {name: {"shape": list(shape), "ggml_type": kind} for name, (shape, kind, _) in actual.items()},
+                    {
+                        name: {"shape": list(shape), "ggml_type": kind}
+                        for name, (shape, kind, _) in actual.items()
+                    },
                 )
                 for name, payload in self.vectors.items():
                     self.assertEqual(actual[name][2], payload, name)

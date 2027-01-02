@@ -22,7 +22,8 @@ export const CHANGES_PAGE = 100;
 
 const n = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 const s = (v: unknown): string | null => (typeof v === 'string' ? v : null);
-const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+const strings = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
 
 /** Scalar fields of a flat map, in source order. Nested values are omitted. */
 function scalars(v: unknown): [string, string][] {
@@ -30,7 +31,12 @@ function scalars(v: unknown): [string, string][] {
   if (!o) return [];
   const out: [string, string][] = [];
   for (const [k, x] of Object.entries(o)) {
-    if (typeof x === 'string' || typeof x === 'boolean' || (typeof x === 'number' && Number.isFinite(x))) out.push([k, String(x)]);
+    if (
+      typeof x === 'string' ||
+      typeof x === 'boolean' ||
+      (typeof x === 'number' && Number.isFinite(x))
+    )
+      out.push([k, String(x)]);
   }
   return out;
 }
@@ -63,9 +69,21 @@ export interface UsageLayer {
 }
 
 export interface UsageReport {
-  identity: { model: [string, string][]; runtime: [string, string][]; tokenizer: [string, string][] };
+  identity: {
+    model: [string, string][];
+    runtime: [string, string][];
+    tokenizer: [string, string][];
+  };
   traces: { sha256: string | null; prefill_tokens: number | null; decode_tokens: number | null }[];
-  totals: Record<'trace_count' | 'prefill_tokens' | 'decode_tokens' | 'observed_positions' | 'missing_positions' | 'selections', number | null>;
+  totals: Record<
+    | 'trace_count'
+    | 'prefill_tokens'
+    | 'decode_tokens'
+    | 'observed_positions'
+    | 'missing_positions'
+    | 'selections',
+    number | null
+  >;
   layers: UsageLayer[];
   caveats: string[];
 }
@@ -85,7 +103,12 @@ function phase(v: unknown): Phase | null {
       weight_sum: n(e.weight_sum),
       weight_mean: n(e.weight_mean),
     }));
-  return { observed_positions: n(p.observed_positions), missing_positions: n(p.missing_positions), selections: n(p.selections), experts };
+  return {
+    observed_positions: n(p.observed_positions),
+    missing_positions: n(p.missing_positions),
+    selections: n(p.selections),
+    experts,
+  };
 }
 
 function readUsage(r: Record<string, unknown>): UsageReport | string {
@@ -99,8 +122,19 @@ function readUsage(r: Record<string, unknown>): UsageReport | string {
   layers.sort((a, b) => a.layer - b.layer);
   const t = obj(r.totals) ?? {};
   return {
-    identity: { model: scalars(r.model), runtime: scalars(r.runtime), tokenizer: scalars(r.tokenizer) },
-    traces: (Array.isArray(r.traces) ? r.traces : []).map(obj).filter((x): x is Record<string, unknown> => !!x).map((x) => ({ sha256: s(x.sha256), prefill_tokens: n(x.prefill_tokens), decode_tokens: n(x.decode_tokens) })),
+    identity: {
+      model: scalars(r.model),
+      runtime: scalars(r.runtime),
+      tokenizer: scalars(r.tokenizer),
+    },
+    traces: (Array.isArray(r.traces) ? r.traces : [])
+      .map(obj)
+      .filter((x): x is Record<string, unknown> => !!x)
+      .map((x) => ({
+        sha256: s(x.sha256),
+        prefill_tokens: n(x.prefill_tokens),
+        decode_tokens: n(x.decode_tokens),
+      })),
     totals: {
       trace_count: n(t.trace_count),
       prefill_tokens: n(t.prefill_tokens),
@@ -115,14 +149,21 @@ function readUsage(r: Record<string, unknown>): UsageReport | string {
 }
 
 /** Observed share of routing positions; null when unknown or no positions. */
-export function usageCoverage(p: { observed_positions: number | null; missing_positions: number | null } | null): number | null {
+export function usageCoverage(
+  p: { observed_positions: number | null; missing_positions: number | null } | null,
+): number | null {
   if (!p || p.observed_positions === null || p.missing_positions === null) return null;
   const all = p.observed_positions + p.missing_positions;
   return all > 0 ? p.observed_positions / all : null;
 }
 
-export function topExperts(experts: ExpertRow[], limit = EXPERTS_SHOWN): { shown: ExpertRow[]; hidden: number } {
-  const sorted = [...experts].sort((a, b) => (b.selections ?? -1) - (a.selections ?? -1) || a.expert - b.expert);
+export function topExperts(
+  experts: ExpertRow[],
+  limit = EXPERTS_SHOWN,
+): { shown: ExpertRow[]; hidden: number } {
+  const sorted = [...experts].sort(
+    (a, b) => (b.selections ?? -1) - (a.selections ?? -1) || a.expert - b.expert,
+  );
   return { shown: sorted.slice(0, limit), hidden: Math.max(0, sorted.length - limit) };
 }
 
@@ -162,19 +203,28 @@ export interface PreviewReport {
   alternate: [string, string][];
   changes: Change[];
   size: { base: number | null; predicted: number | null; delta: number | null };
-  files: { filename: string; base: number | null; predicted: number | null; delta: number | null; baseOverhead: number | null; predictedOverhead: number | null }[];
+  files: {
+    filename: string;
+    base: number | null;
+    predicted: number | null;
+    delta: number | null;
+    baseOverhead: number | null;
+    predictedOverhead: number | null;
+  }[];
 }
 
 function side(v: unknown): TensorSide | null {
   const o = obj(v);
   if (!o) return null;
-  const shape = Array.isArray(o.shape) && o.shape.every((d) => n(d) !== null) ? (o.shape as number[]) : null;
+  const shape =
+    Array.isArray(o.shape) && o.shape.every((d) => n(d) !== null) ? (o.shape as number[]) : null;
   return { encoding: s(o.encoding), shape, payload_bytes: n(o.payload_bytes) };
 }
 
 function readPreview(r: Record<string, unknown>): PreviewReport | string {
   const recipe = obj(r.resolved_recipe);
-  if (!recipe || !Array.isArray(recipe.changes)) return 'The profile preview has no resolved recipe changes.';
+  if (!recipe || !Array.isArray(recipe.changes))
+    return 'The profile preview has no resolved recipe changes.';
   const changes: Change[] = recipe.changes
     .map(obj)
     .filter((c): c is Record<string, unknown> => !!c)
@@ -192,8 +242,12 @@ function readPreview(r: Record<string, unknown>): PreviewReport | string {
         before,
         after,
         delta: bb !== null && ab !== null ? ab - bb : null,
-        encodingChanged: before?.encoding != null && after?.encoding != null ? before.encoding !== after.encoding : null,
-        shapeChanged: before?.shape && after?.shape ? before.shape.join('x') !== after.shape.join('x') : null,
+        encodingChanged:
+          before?.encoding != null && after?.encoding != null
+            ? before.encoding !== after.encoding
+            : null,
+        shapeChanged:
+          before?.shape && after?.shape ? before.shape.join('x') !== after.shape.join('x') : null,
       };
     });
   const size = obj(r.size) ?? {};
@@ -203,14 +257,20 @@ function readPreview(r: Record<string, unknown>): PreviewReport | string {
     claimedRunnable: r.executable === true || r.release_eligible === true,
     compatibility: [
       ...scalars(r.source_compatibility),
-      ...Object.entries(obj(r.source_compatibility) ?? {}).flatMap(([k, v]) => scalars(v).map(([kk, vv]): [string, string] => [`${k}.${kk}`, vv])),
+      ...Object.entries(obj(r.source_compatibility) ?? {}).flatMap(([k, v]) =>
+        scalars(v).map(([kk, vv]): [string, string] => [`${k}.${kk}`, vv]),
+      ),
     ],
     limits: strings(r.limits),
     recipeSha256: s(r.resolved_recipe_sha256),
     base: scalars(recipe.base),
     alternate: scalars(recipe.alternate),
     changes,
-    size: { base: n(size.base_hgn_bytes), predicted: n(size.predicted_hgn_bytes), delta: n(size.delta_hgn_bytes) },
+    size: {
+      base: n(size.base_hgn_bytes),
+      predicted: n(size.predicted_hgn_bytes),
+      delta: n(size.delta_hgn_bytes),
+    },
     files: (Array.isArray(size.files) ? size.files : [])
       .map(obj)
       .filter((f): f is Record<string, unknown> => !!f)
@@ -272,7 +332,13 @@ function readSpeculation(r: Record<string, unknown>): SpeculationReport | string
       return {
         name,
         stats: x
-          ? { rounds: n(x.rounds), drafted: n(x.drafted), accepted: n(x.accepted), acceptance_fraction: n(x.acceptance_fraction), accepted_per_round: n(x.accepted_per_round) }
+          ? {
+              rounds: n(x.rounds),
+              drafted: n(x.drafted),
+              accepted: n(x.accepted),
+              acceptance_fraction: n(x.acceptance_fraction),
+              accepted_per_round: n(x.accepted_per_round),
+            }
           : null,
       };
     }),
@@ -282,7 +348,11 @@ function readSpeculation(r: Record<string, unknown>): SpeculationReport | string
 // ---- Detection ----
 
 export type Parsed =
-  | {kind: 'expertMap'; report: {source: string; method: string; layers: {layer: number; order: number[]}[]}; fileSha?: string}
+  | {
+      kind: 'expertMap';
+      report: { source: string; method: string; layers: { layer: number; order: number[] }[] };
+      fileSha?: string;
+    }
   | { kind: 'usage'; report: UsageReport }
   | { kind: 'preview'; report: PreviewReport }
   | { kind: 'speculation'; report: SpeculationReport }
@@ -306,17 +376,47 @@ export function parseReportText(text: string): Parsed {
   if (r.schema === 'brewery.expert-map.v1') {
     const source = r.source_sha256;
     const entries = Object.entries(obj(r.layers) ?? {});
-    const layers: {layer: number; order: number[]}[] = [];
-    if (typeof source !== 'string' || !/^[0-9a-f]{64}$/.test(source) || !entries.length || entries.length > 4096)
-      return {kind:'error', message:'Expected a source SHA-256 and a nonempty bounded layer map.'};
+    const layers: { layer: number; order: number[] }[] = [];
+    if (
+      typeof source !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(source) ||
+      !entries.length ||
+      entries.length > 4096
+    )
+      return {
+        kind: 'error',
+        message: 'Expected a source SHA-256 and a nonempty bounded layer map.',
+      };
     for (const [id, order] of entries) {
-      if (!/^(0|[1-9]\d{0,5})$/.test(id) || !Array.isArray(order) || !order.length || order.length > 65536 ||
-          order.some(x => !Number.isSafeInteger(x) || x < 0 || x >= 65536) || new Set(order).size !== order.length)
-        return {kind:'error', message:'Invalid layer ID or expert list. Each retained expert must appear exactly once in its layer.'};
-      layers.push({layer: Number(id), order});
+      if (
+        !/^(0|[1-9]\d{0,5})$/.test(id) ||
+        !Array.isArray(order) ||
+        !order.length ||
+        order.length > 65536 ||
+        order.some((x) => !Number.isSafeInteger(x) || x < 0 || x >= 65536) ||
+        new Set(order).size !== order.length
+      )
+        return {
+          kind: 'error',
+          message:
+            'Invalid layer ID or expert list. Each retained expert must appear exactly once in its layer.',
+        };
+      layers.push({ layer: Number(id), order });
     }
     const method = obj(r.review)?.method;
-    return {kind:'expertMap', report:{source, layers, method:method === 'frequency' ? 'Routing frequency' : method === 'reap' ? 'REAP saliency' : 'Not specified'}};
+    return {
+      kind: 'expertMap',
+      report: {
+        source,
+        layers,
+        method:
+          method === 'frequency'
+            ? 'Routing frequency'
+            : method === 'reap'
+              ? 'REAP saliency'
+              : 'Not specified',
+      },
+    };
   }
   if (r.schema === USAGE_SCHEMA) {
     const u = readUsage(r);
@@ -328,9 +428,14 @@ export function parseReportText(text: string): Parsed {
   }
   if (r.schema === SPECULATION_SCHEMA) {
     const x = readSpeculation(r);
-    return typeof x === 'string' ? { kind: 'error', message: x } : { kind: 'speculation', report: x };
+    return typeof x === 'string'
+      ? { kind: 'error', message: x }
+      : { kind: 'speculation', report: x };
   }
-  return { kind: 'error', message: `Not supported (${schemaLabel(r.schema)}). Open an expert map, expert usage report, profile size preview or speculation report.` };
+  return {
+    kind: 'error',
+    message: `Not supported (${schemaLabel(r.schema)}). Open an expert map, expert usage report, profile size preview or speculation report.`,
+  };
 }
 
 /** Minimal File shape so tests do not need a DOM. */
@@ -343,12 +448,17 @@ export interface FileLike {
 
 export async function readFileBounded(file: FileLike): Promise<Parsed> {
   if (file.size > MAX_FILE_BYTES)
-    return { kind: 'error', message: `The file is larger than ${MAX_FILE_BYTES / 1024 / 1024} MiB. Derived reports are smaller; raw traces are not accepted.` };
+    return {
+      kind: 'error',
+      message: `The file is larger than ${MAX_FILE_BYTES / 1024 / 1024} MiB. Derived reports are smaller; raw traces are not accepted.`,
+    };
   try {
     const parsed = parseReportText(await file.text());
     if (parsed.kind === 'expertMap' && file.arrayBuffer && globalThis.crypto?.subtle) {
       const hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
-      parsed.fileSha = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
+      parsed.fileSha = Array.from(new Uint8Array(hash), (b) =>
+        b.toString(16).padStart(2, '0'),
+      ).join('');
     }
     return parsed;
   } catch {
@@ -379,8 +489,13 @@ export function signedBytes(v: number | null): string {
 }
 
 /** Encoding transitions with change count and summed payload delta (bytes only; unknown deltas are counted apart). */
-export function codecTransitions(changes: Change[]): { from: string; to: string; kind: string; count: number; delta: number; unknown: number }[] {
-  const map = new Map<string, { from: string; to: string; kind: string; count: number; delta: number; unknown: number }>();
+export function codecTransitions(
+  changes: Change[],
+): { from: string; to: string; kind: string; count: number; delta: number; unknown: number }[] {
+  const map = new Map<
+    string,
+    { from: string; to: string; kind: string; count: number; delta: number; unknown: number }
+  >();
   for (const c of changes) {
     const from = c.before?.encoding ?? '?';
     const to = c.after?.encoding ?? '?';

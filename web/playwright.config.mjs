@@ -11,8 +11,10 @@ export default defineConfig({
     serviceWorkers: 'block',
     trace: 'retain-on-failure',
   },
-  projects: [1280, 390].flatMap((width) => ['light', 'dark'].map((colorScheme) => ({
-    name: `${width}-${colorScheme}`,
-    use: { viewport: { width, height: 900 }, colorScheme },
-  }))),
+  projects: [1280, 390].flatMap((width) =>
+    ['light', 'dark'].map((colorScheme) => ({
+      name: `${width}-${colorScheme}`,
+      use: { viewport: { width, height: 900 }, colorScheme },
+    })),
+  ),
 });

@@ -39,16 +39,22 @@ def file_digest(path):
 def check_case(src, dst, case):
     sha = file_digest(src)
     result = subprocess.run(
-        [sys.executable, "-B", str(EXACT_EXPORT), "--encoded-sha256", sha,
-         "--to", "hgn", str(src), str(dst)],
-        capture_output=True, text=True, timeout=30,
+        [sys.executable, "-B", str(EXACT_EXPORT), "--encoded-sha256", sha, "--to", "hgn", str(src), str(dst)],
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
     need(result.returncode == 0, result.stderr.strip())
     receipt = json.loads(result.stdout)
-    need(receipt["encoded_sha256"] == sha and receipt["output_sha256"] == file_digest(dst)
-         and receipt["source_format"] == "gguf" and receipt["format"] == "hgn"
-         and receipt["verification"] == "adapter-verified" and receipt["runtime_tested"] is False,
-         "wrong exact-export receipt")
+    need(
+        receipt["encoded_sha256"] == sha
+        and receipt["output_sha256"] == file_digest(dst)
+        and receipt["source_format"] == "gguf"
+        and receipt["format"] == "hgn"
+        and receipt["verification"] == "adapter-verified"
+        and receipt["runtime_tested"] is False,
+        "wrong exact-export receipt",
+    )
 
     original = gguf.GGUFReader(src)
     shelf = Reader(dst)
@@ -56,11 +62,16 @@ def check_case(src, dst, case):
     need(list(shelf.metadata) == [field.name for field in fields], "GGUF metadata keys changed")
     for field in fields:
         actual = shelf.metadata[field.name]
-        need(actual.gguf_type == int(field.types[0]) and actual.raw == b"".join(
-            part.tobytes() for part in field.parts), f"GGUF metadata changed: {field.name}")
+        need(
+            actual.gguf_type == int(field.types[0])
+            and actual.raw == b"".join(part.tobytes() for part in field.parts),
+            f"GGUF metadata changed: {field.name}",
+        )
     need(shelf.source_sha256 == sha, "wrong GGUF source identity in shelf")
-    need(list(shelf.tensors) == [tensor.name for tensor in original.tensors],
-         "tensor membership or order changed")
+    need(
+        list(shelf.tensors) == [tensor.name for tensor in original.tensors],
+        "tensor membership or order changed",
+    )
     need(set(case["tensors"]) == set(shelf.tensors), "fixture inventory differs from encoder report")
 
     seen = Counter()
@@ -72,13 +83,20 @@ def check_case(src, dst, case):
         shape = tuple(int(n) for n in t.shape[::-1])
         expected = t.data.tobytes()
         expected_record = case["tensors"][t.name]
-        need(expected_record["shape"] == list(t.shape)
-             and expected_record["type_id"] == int(kind)
-             and expected_record["sha256"] == hashlib.sha256(expected).hexdigest(),
-             f"fixture tensor differs from encoder report: {t.name}")
+        need(
+            expected_record["shape"] == list(t.shape)
+            and expected_record["type_id"] == int(kind)
+            and expected_record["sha256"] == hashlib.sha256(expected).hexdigest(),
+            f"fixture tensor differs from encoder report: {t.name}",
+        )
         m = shelf.tensors[t.name]
-        need(m.ggml_type == int(kind) and m.shape == shape and m.size == len(expected)
-             and shelf.encoded(t.name) == expected, f"HGN tensor/encoded bytes changed: {t.name}")
+        need(
+            m.ggml_type == int(kind)
+            and m.shape == shape
+            and m.size == len(expected)
+            and shelf.encoded(t.name) == expected,
+            f"HGN tensor/encoded bytes changed: {t.name}",
+        )
         seen[kind.name] += 1
         encoded_bytes += len(expected)
         try:
@@ -87,11 +105,19 @@ def check_case(src, dst, case):
             no_cpu.add(kind.name)
             continue
         actual = shelf.decode(t.name)
-        need(actual.shape == reference.shape and actual.dtype == reference.dtype
-             and actual.tobytes() == reference.tobytes(), f"CPU decode differs: {t.name}")
+        need(
+            actual.shape == reference.shape
+            and actual.dtype == reference.dtype
+            and actual.tobytes() == reference.tobytes(),
+            f"CPU decode differs: {t.name}",
+        )
         elements += int(reference.size)
-    return {"tensors": dict(seen), "encoded_bytes": encoded_bytes,
-            "cpu_values": elements, "without_cpu_decode": sorted(no_cpu)}
+    return {
+        "tensors": dict(seen),
+        "encoded_bytes": encoded_bytes,
+        "cpu_values": elements,
+        "without_cpu_decode": sorted(no_cpu),
+    }
 
 
 def smoke(fixtures, out):
@@ -100,16 +126,21 @@ def smoke(fixtures, out):
     want_cases |= {f"exact-{t['id']}" for t in catalog["tensor_types"]}
     want_cases.add("global-MXFP4_MOE-experts")
     report = fixtures / "report.json"
-    need(report.is_file() and not report.is_symlink() and report.stat().st_size <= 2 << 20,
-         "missing or oversized encoder fixture report")
+    need(
+        report.is_file() and not report.is_symlink() and report.stat().st_size <= 2 << 20,
+        "missing or oversized encoder fixture report",
+    )
     source_report = json.loads(report.read_text(encoding="utf-8"))
     cases = {case["case"]: case for case in source_report["runs"]}
-    need(source_report["schema"] == "brewery-gguf-catalog-smoke-v1"
-         and source_report["catalog_revision"] == catalog["encoder_revision"]
-         and len(cases) == len(want_cases) == len(source_report["runs"]) == 65
-         and set(cases) == want_cases and source_report["failed"] == 0
-         and all(case["status"] == "passed" for case in cases.values()),
-         "expected all 65 successful pinned encoder fixtures")
+    need(
+        source_report["schema"] == "brewery-gguf-catalog-smoke-v1"
+        and source_report["catalog_revision"] == catalog["encoder_revision"]
+        and len(cases) == len(want_cases) == len(source_report["runs"]) == 65
+        and set(cases) == want_cases
+        and source_report["failed"] == 0
+        and all(case["status"] == "passed" for case in cases.values()),
+        "expected all 65 successful pinned encoder fixtures",
+    )
     rows = []
     types = Counter()
     without_cpu = set()
@@ -128,11 +159,14 @@ def smoke(fixtures, out):
         "schema": "brewery-ggml-hgn-catalog-smoke-v1",
         "encoder_revision": catalog["encoder_revision"],
         "encoder_binary_sha256": source_report["encoder_binary_sha256"],
-        "passed": passed, "failed": len(rows) - passed,
-        "tensor_count": sum(types.values()), "encoding_counts": dict(sorted(types.items())),
+        "passed": passed,
+        "failed": len(rows) - passed,
+        "tensor_count": sum(types.values()),
+        "encoding_counts": dict(sorted(types.items())),
         "encoded_bytes": sum(r.get("encoded_bytes", 0) for r in rows),
         "cpu_values": sum(r.get("cpu_values", 0) for r in rows),
-        "without_cpu_decode": sorted(without_cpu), "missing_catalog_encodings": missing,
+        "without_cpu_decode": sorted(without_cpu),
+        "missing_catalog_encodings": missing,
         "cases": rows,
     }
     (out / "report.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

@@ -1,4 +1,5 @@
 """Stop the private container if its job stops renewing the lease."""
+
 import os
 import signal
 import sys

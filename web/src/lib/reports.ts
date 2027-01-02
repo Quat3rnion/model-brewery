@@ -45,13 +45,48 @@ export function latestJobFor(jobs: JobSummary[], kind: string, modelId: string):
 }
 
 function nonTerminal(job: JobSummary | null, what: string): ReportLine | null {
-  if (!job) return { status: 'not-run', label: 'Not run', detail: `No ${what} job for this entry.`, jobId: null };
-  if (job.state === 'queued') return { status: 'queued', label: 'Queued', detail: `${what} job waits in the queue.`, jobId: job.id };
-  if (isActive(job.state)) return { status: 'running', label: 'Running', detail: `${what} job is running. No result yet.`, jobId: job.id };
-  if (job.state === 'cancelled') return { status: 'cancelled', label: 'Cancelled', detail: `The last ${what} job was cancelled. No result.`, jobId: job.id };
+  if (!job)
+    return {
+      status: 'not-run',
+      label: 'Not run',
+      detail: `No ${what} job for this entry.`,
+      jobId: null,
+    };
+  if (job.state === 'queued')
+    return {
+      status: 'queued',
+      label: 'Queued',
+      detail: `${what} job waits in the queue.`,
+      jobId: job.id,
+    };
+  if (isActive(job.state))
+    return {
+      status: 'running',
+      label: 'Running',
+      detail: `${what} job is running. No result yet.`,
+      jobId: job.id,
+    };
+  if (job.state === 'cancelled')
+    return {
+      status: 'cancelled',
+      label: 'Cancelled',
+      detail: `The last ${what} job was cancelled. No result.`,
+      jobId: job.id,
+    };
   if (job.state === 'interrupted' || job.state === 'missing')
-    return { status: 'interrupted', label: 'Interrupted', detail: `The last ${what} job was interrupted. Partial output is excluded.`, jobId: job.id };
-  if (job.state === 'failed') return { status: 'failed', label: 'Failed', detail: job.error ?? `The ${what} job failed.`, jobId: job.id };
+    return {
+      status: 'interrupted',
+      label: 'Interrupted',
+      detail: `The last ${what} job was interrupted. Partial output is excluded.`,
+      jobId: job.id,
+    };
+  if (job.state === 'failed')
+    return {
+      status: 'failed',
+      label: 'Failed',
+      detail: job.error ?? `The ${what} job failed.`,
+      jobId: job.id,
+    };
   return null;
 }
 
@@ -70,21 +105,50 @@ export function explicitVerdict(report: unknown): boolean | null {
   return null;
 }
 
-export function verificationLine(job: JobSummary | null, detail: JobDetail | undefined): ReportLine {
+export function verificationLine(
+  job: JobSummary | null,
+  detail: JobDetail | undefined,
+): ReportLine {
   const early = nonTerminal(job, 'verification');
   if (early) return early;
   const id = job!.id;
   const result = obj(detail?.result);
-  if (!result) return { status: 'completed', label: 'Finished', detail: 'Result not loaded.', jobId: id };
+  if (!result)
+    return { status: 'completed', label: 'Finished', detail: 'Result not loaded.', jobId: id };
   const v = fileVerificationStatus(result);
-  if (v === 'passed') return { status: 'passed', label: 'Files verified', detail: 'File verification passed and the verify report states a pass.', jobId: id };
-  if (v === 'failed') return { status: 'failed', label: 'Verification failed', detail: 'The verify result states a failure.', jobId: id };
-  if (v === 'not_performed') return { status: 'completed', label: 'Not performed', detail: 'The job did not verify the files.', jobId: id };
-  return { status: 'completed', label: 'No verdict', detail: 'The job finished, but the result has no explicit verdict. Read the report.', jobId: id };
+  if (v === 'passed')
+    return {
+      status: 'passed',
+      label: 'Files verified',
+      detail: 'File verification passed and the verify report states a pass.',
+      jobId: id,
+    };
+  if (v === 'failed')
+    return {
+      status: 'failed',
+      label: 'Verification failed',
+      detail: 'The verify result states a failure.',
+      jobId: id,
+    };
+  if (v === 'not_performed')
+    return {
+      status: 'completed',
+      label: 'Not performed',
+      detail: 'The job did not verify the files.',
+      jobId: id,
+    };
+  return {
+    status: 'completed',
+    label: 'No verdict',
+    detail: 'The job finished, but the result has no explicit verdict. Read the report.',
+    jobId: id,
+  };
 }
 
 /** Pass only when file_verification.status is passed AND report.passed is true. */
-export function fileVerificationStatus(result: Record<string, unknown>): 'passed' | 'failed' | 'not_performed' | null {
+export function fileVerificationStatus(
+  result: Record<string, unknown>,
+): 'passed' | 'failed' | 'not_performed' | null {
   const fileStatus = obj(result.file_verification)?.status;
   const reportPassed = obj(result.report)?.passed;
   if (fileStatus === 'not_performed') return 'not_performed';
@@ -97,11 +161,22 @@ export function generationLine(job: JobSummary | null, detail: JobDetail | undef
   const early = nonTerminal(job, 'generation');
   if (early) return early;
   const result = obj(detail?.result);
-  if (!result) return { status: 'completed', label: 'Finished', detail: 'Result not loaded.', jobId: job!.id };
+  if (!result)
+    return { status: 'completed', label: 'Finished', detail: 'Result not loaded.', jobId: job!.id };
   const proof = loadProofText(result.load_proof);
   if (typeof result.text !== 'string')
-    return { status: 'failed', label: 'No text', detail: `The result has no generated text. ${proof}`, jobId: job!.id };
-  return { status: 'completed', label: 'Text generated', detail: `Generation is not a quality result. ${proof}`, jobId: job!.id };
+    return {
+      status: 'failed',
+      label: 'No text',
+      detail: `The result has no generated text. ${proof}`,
+      jobId: job!.id,
+    };
+  return {
+    status: 'completed',
+    label: 'Text generated',
+    detail: `Generation is not a quality result. ${proof}`,
+    jobId: job!.id,
+  };
 }
 
 export function loadProofText(proof: unknown): string {
@@ -144,19 +219,32 @@ export function readScore(result: Record<string, unknown> | null): Score | null 
 }
 
 export function accuracyText(score: Score): string {
-  const bp = typeof score.accuracy_basis_points === 'number' ? score.accuracy_basis_points : score.total > 0 ? (score.correct * 10000) / score.total : NaN;
+  const bp =
+    typeof score.accuracy_basis_points === 'number'
+      ? score.accuracy_basis_points
+      : score.total > 0
+        ? (score.correct * 10000) / score.total
+        : NaN;
   const pct = Number.isFinite(bp) ? `${(bp / 100).toFixed(2)}%` : '—';
   return `${score.correct.toLocaleString()} / ${score.total.toLocaleString()} correct (${pct})`;
 }
 
 export function referenceInfo(r: Record<string, unknown> | null) {
-  if (!r || !(r.comparison || r.baseline_identity || r.baseline_score || r.baseline_artifact)) return null;
+  if (!r || !(r.comparison || r.baseline_identity || r.baseline_score || r.baseline_artifact))
+    return null;
   const identity = obj(r.baseline_identity);
   const provenance = obj(identity?.provenance);
   return {
     scope: typeof r.reference_scope === 'string' ? r.reference_scope : null,
-    precision: typeof provenance?.precision === 'string' ? provenance.precision : r.reference_scope === 'attested_bf16_same_source' ? 'BF16' : null,
-    identity: r.baseline_identity ?? null, score: r.baseline_score ?? null, artifact: r.baseline_artifact ?? null,
+    precision:
+      typeof provenance?.precision === 'string'
+        ? provenance.precision
+        : r.reference_scope === 'attested_bf16_same_source'
+          ? 'BF16'
+          : null,
+    identity: r.baseline_identity ?? null,
+    score: r.baseline_score ?? null,
+    artifact: r.baseline_artifact ?? null,
   };
 }
 
@@ -166,19 +254,38 @@ export function benchmarkLine(job: JobSummary | null, detail: JobDetail | undefi
   if (early) return { ...early, detail: `${early.detail} ${disclaimer}` };
   const id = job!.id;
   const result = obj(detail?.result);
-  if (!result) return { status: 'completed', label: 'Finished', detail: `Result not loaded. ${disclaimer}`, jobId: id };
+  if (!result)
+    return {
+      status: 'completed',
+      label: 'Finished',
+      detail: `Result not loaded. ${disclaimer}`,
+      jobId: id,
+    };
   const score = readScore(result);
-  if (!score) return { status: 'completed', label: 'No score', detail: `The job finished without a score. ${disclaimer}`, jobId: id };
+  if (!score)
+    return {
+      status: 'completed',
+      label: 'No score',
+      detail: `The job finished without a score. ${disclaimer}`,
+      jobId: id,
+    };
   const full = isFullSplit(result);
   if (full !== true)
     return {
       status: 'not-qualifying',
-      label: isSynthetic(result) ? 'Synthetic fixture' : full === false ? 'Not the full split' : 'Split not confirmed',
+      label: isSynthetic(result)
+        ? 'Synthetic fixture'
+        : full === false
+          ? 'Not the full split'
+          : 'Split not confirmed',
       detail: `${accuracyText(score)}. ${disclaimer}`,
       jobId: id,
     };
   const comparison = obj(result.comparison);
-  const delta = typeof comparison?.delta_correct === 'number' ? ` Candidate minus reference: ${comparison.delta_correct >= 0 ? '+' : ''}${comparison.delta_correct} correct.` : '';
+  const delta =
+    typeof comparison?.delta_correct === 'number'
+      ? ` Candidate minus reference: ${comparison.delta_correct >= 0 ? '+' : ''}${comparison.delta_correct} correct.`
+      : '';
   return {
     status: 'completed',
     label: comparison ? 'GSM8K score with reference' : 'Standalone GSM8K score',
@@ -202,15 +309,23 @@ const NO_VERDICT: ReportStatus[] = ['queued', 'running', 'cancelled', 'interrupt
  * job without a verdict does not hide the last verdict.
  */
 export function bundleLine(
-  jobs: JobSummary[], details: Readonly<Record<string, JobDetail>>, kind: string, bundle: string,
+  jobs: JobSummary[],
+  details: Readonly<Record<string, JobDetail>>,
+  kind: string,
+  bundle: string,
   line: (job: JobSummary | null, detail: JobDetail | undefined) => ReportLine,
 ): ReportLine {
   const dated = (job: JobSummary | null): ReportLine => {
     const detail = job ? details[job.id] : undefined;
     const base = line(job, detail);
     if (!job || isActive(job.state)) return base;
-    const hash = base.status === 'passed' || base.status === 'failed' ? verifiedHash(detail, bundle) : null;
-    return { ...base, at: formatTime(endedAt(job)) || undefined, detail: hash ? `${base.detail} Bundle SHA-256 ${hash}.` : base.detail };
+    const hash =
+      base.status === 'passed' || base.status === 'failed' ? verifiedHash(detail, bundle) : null;
+    return {
+      ...base,
+      at: formatTime(endedAt(job)) || undefined,
+      detail: hash ? `${base.detail} Bundle SHA-256 ${hash}.` : base.detail,
+    };
   };
   const latest = latestJobFor(jobs, kind, bundle);
   const now = dated(latest);
@@ -220,8 +335,16 @@ export function bundleLine(
 }
 
 /** Newest job of a kind that ended with a result or an error. */
-export function latestVerdictJob(jobs: JobSummary[], kind: string, bundle: string): JobSummary | null {
-  return latestJobFor(jobs.filter((j) => j.state === 'succeeded' || j.state === 'failed'), kind, bundle);
+export function latestVerdictJob(
+  jobs: JobSummary[],
+  kind: string,
+  bundle: string,
+): JobSummary | null {
+  return latestJobFor(
+    jobs.filter((j) => j.state === 'succeeded' || j.state === 'failed'),
+    kind,
+    bundle,
+  );
 }
 
 export function lineTone(status: ReportStatus): 'ok' | 'bad' | 'warn' | 'info' | 'muted' {

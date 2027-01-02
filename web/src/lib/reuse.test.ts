@@ -7,8 +7,21 @@ describe('reuse', () => {
     expect(reuse(a, structuredClone(a))).toBe(a);
   });
   it('replaces only what changed and matches rows by ID', () => {
-    const a = { hosts: [{ id: 'h' }], jobs: [{ id: 'a', state: 'running' }, { id: 'b', state: 'queued' }] };
-    const b = reuse(a, { hosts: [{ id: 'h' }], jobs: [{ id: 'c', state: 'queued' }, { id: 'a', state: 'running' }, { id: 'b', state: 'running' }] });
+    const a = {
+      hosts: [{ id: 'h' }],
+      jobs: [
+        { id: 'a', state: 'running' },
+        { id: 'b', state: 'queued' },
+      ],
+    };
+    const b = reuse(a, {
+      hosts: [{ id: 'h' }],
+      jobs: [
+        { id: 'c', state: 'queued' },
+        { id: 'a', state: 'running' },
+        { id: 'b', state: 'running' },
+      ],
+    });
     expect(b.hosts).toBe(a.hosts);
     expect(b.jobs[1]).toBe(a.jobs[0]);
     expect(b.jobs[2]).not.toBe(a.jobs[1]);

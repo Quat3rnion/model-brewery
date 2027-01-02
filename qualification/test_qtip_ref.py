@@ -30,9 +30,7 @@ class QtipReferenceTests(unittest.TestCase):
             marker = root / "executed"
             candidate = root / "lib/utils/kernel_check.py"
             candidate.parent.mkdir(parents=True)
-            candidate.write_text(
-                f"from pathlib import Path\nPath({str(marker)!r}).touch()\n"
-            )
+            candidate.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
             result = run_probe(root)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("digest mismatch", result.stderr)
@@ -80,8 +78,12 @@ class QtipReferenceTests(unittest.TestCase):
         expected = {
             (mode, L, K, V, Q)
             for mode, L, V, Q in (
-                ("lut", 10, 2, 10), ("1mad", 16, 1, 0), ("2mad", 16, 1, 0),
-                ("3inst", 16, 1, 0), ("quantlut", 16, 1, 8), ("quantlut", 16, 2, 8),
+                ("lut", 10, 2, 10),
+                ("1mad", 16, 1, 0),
+                ("2mad", 16, 1, 0),
+                ("3inst", 16, 1, 0),
+                ("quantlut", 16, 1, 8),
+                ("quantlut", 16, 2, 8),
                 ("quantlut_sym", 16, 2, 8),
             )
             for K in range(1, 5)

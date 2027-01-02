@@ -1,4 +1,5 @@
 """Publish a new artifact directory in one step, or not at all."""
+
 from contextlib import contextmanager
 import os
 from pathlib import Path

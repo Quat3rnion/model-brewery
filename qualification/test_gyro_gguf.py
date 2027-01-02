@@ -20,18 +20,36 @@ WEIGHT = "blk.0.ffn_down_exps.weight"
 # Digests are little-endian float32 from upstream python/tq_ref.py at
 # 587a5269848eb07996c9c1433f9ad638604eb4d8, not from the tool under test.
 VECTORS = {
-    144: ("M", "1c220ad49b07ac2d9fb123198e86bdf801d31abf93783c0a146d9087c73006ce5653",
-          "8be8364c76b72bf181fdfee677e149a2041ae8f3ad7ce258e78ec6f741260bec"),
-    145: ("S", "6b23d91018efffcb05659dd4a691fd6147d6a9d852881a8bd11c",
-          "5b5a59cf10a3bff97e1b776902b6163e5a1da99ec95de29a46b534f7b837fc88"),
-    146: ("S", "b92387b6d863c82295efb6bf72860a8c1ce859826f54aef88814799ec084",
-          "5c7b7fed852d52fee3a9098dd4f56931e9915f6ddde6c32b39518646a3f748d9"),
-    147: ("L", "3d23b0711d1dd588851dac29d343b69e112805a55ff197f81ff8666dcfdae54be6ed53d4a2eb4a5df3d3",
-          "d41aeedd020cf602ca16f3cdf63d1b5eb7edf1bc990a6c68f7beb219690b02aa"),
-    148: ("L", "d3223bdc51154e2298e528367321b6eb99d7b2cde41bcf58e43b6a2dc28f34abe5736df74ef85e886f86de414375c608cda3",
-          "25bf708f76bde86376f553b9c70487126a8f1a8c64433d893e42ef19313ccfa7"),
-    149: ("L", "b922dcbd2be5e67ea403c0415335f46cab75a29362d600cdc1c473a1b9480d07de5b92473a3acb7b24edd9c4ff85bee2928163169d459858d7b7",
-          "57a575a11a7d6aaa116fa8cdb2b37c12b5a32cebe82365fc7dd59a41533c4b90"),
+    144: (
+        "M",
+        "1c220ad49b07ac2d9fb123198e86bdf801d31abf93783c0a146d9087c73006ce5653",
+        "8be8364c76b72bf181fdfee677e149a2041ae8f3ad7ce258e78ec6f741260bec",
+    ),
+    145: (
+        "S",
+        "6b23d91018efffcb05659dd4a691fd6147d6a9d852881a8bd11c",
+        "5b5a59cf10a3bff97e1b776902b6163e5a1da99ec95de29a46b534f7b837fc88",
+    ),
+    146: (
+        "S",
+        "b92387b6d863c82295efb6bf72860a8c1ce859826f54aef88814799ec084",
+        "5c7b7fed852d52fee3a9098dd4f56931e9915f6ddde6c32b39518646a3f748d9",
+    ),
+    147: (
+        "L",
+        "3d23b0711d1dd588851dac29d343b69e112805a55ff197f81ff8666dcfdae54be6ed53d4a2eb4a5df3d3",
+        "d41aeedd020cf602ca16f3cdf63d1b5eb7edf1bc990a6c68f7beb219690b02aa",
+    ),
+    148: (
+        "L",
+        "d3223bdc51154e2298e528367321b6eb99d7b2cde41bcf58e43b6a2dc28f34abe5736df74ef85e886f86de414375c608cda3",
+        "25bf708f76bde86376f553b9c70487126a8f1a8c64433d893e42ef19313ccfa7",
+    ),
+    149: (
+        "L",
+        "b922dcbd2be5e67ea403c0415335f46cab75a29362d600cdc1c473a1b9480d07de5b92473a3acb7b24edd9c4ff85bee2928163169d459858d7b7",
+        "57a575a11a7d6aaa116fa8cdb2b37c12b5a32cebe82365fc7dd59a41533c4b90",
+    ),
 }
 
 
@@ -85,7 +103,10 @@ class GyroQualification(unittest.TestCase):
             path.write_bytes(raw)
             run = subprocess.run(
                 [sys.executable, str(TOOL), str(path), *args],
-                capture_output=True, text=True, check=False, timeout=10,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
             )
             self.assertEqual(path.read_bytes(), raw)
             return run
@@ -138,8 +159,12 @@ class GyroQualification(unittest.TestCase):
         # ggml.c type_traits and ggml-common.h block sizes at the reader pin.
         # IQ4_KS, IQ2_KS, IQ4_KSS, Q8_K16, Q8_K32, Q8_KR8 respectively.
         for kind, width, size in (
-            (144, 256, 140), (145, 256, 72), (146, 256, 132),
-            (147, 128, 148), (148, 256, 296), (149, 256, 296),
+            (144, 256, 140),
+            (145, 256, 72),
+            (146, 256, 132),
+            (147, 128, 148),
+            (148, 256, 296),
+            (149, 256, 296),
         ):
             ordinary = dict(kind=kind, profile=VECTORS[kind][0], width=width, payload=bytes(size))
             for fields, message in (
@@ -169,13 +194,20 @@ class GyroQualification(unittest.TestCase):
                 payload = bytes(3 * len(block)) + block
                 run = self.inspect(
                     fixture(kind=kind, profile=profile, rows=4, payload=payload),
-                    "--tensor", WEIGHT, "--block", "3", "--codebook", CODEBOOK,
+                    "--tensor",
+                    WEIGHT,
+                    "--block",
+                    "3",
+                    "--codebook",
+                    CODEBOOK,
                 )
                 self.assertEqual(run.returncode, 0, run.stderr)
                 sample = json.loads(run.stdout)["sample"]
                 self.assertEqual(sample["basis"], "stored-rotated")
                 self.assertEqual(sample["packed_sha256"], hashlib.sha256(block).hexdigest())
-                self.assertEqual(hashlib.sha256(struct.pack("<128f", *sample["values"])).hexdigest(), expected)
+                self.assertEqual(
+                    hashlib.sha256(struct.pack("<128f", *sample["values"])).hexdigest(), expected
+                )
 
 
 if __name__ == "__main__":

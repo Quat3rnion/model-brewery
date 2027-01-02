@@ -1,4 +1,5 @@
 """Exact Linux O_DIRECT SHA-256, with no buffered read fallback."""
+
 import ctypes as c
 import fcntl
 import hashlib
@@ -42,9 +43,9 @@ def alignment(fd):
     dio, dio_read = 0x2000, 0x20000
     buf = c.create_string_buffer(256)
     ctypes_check(LIBC.statx(fd, b"", 0x1000, dio | dio_read, buf), "statx")
-    mask, = struct.unpack_from("=I", buf)
+    (mask,) = struct.unpack_from("=I", buf)
     mem, off = struct.unpack_from("=II", buf, 0x98)
-    off_read, = struct.unpack_from("=I", buf, 0xB4)
+    (off_read,) = struct.unpack_from("=I", buf, 0xB4)
     if mask & dio_read and off_read:
         off = off_read
     if not mask & dio:
@@ -57,8 +58,10 @@ def alignment(fd):
         except OSError as e:
             raise DirectHashError("filesystem did not report supported direct-read alignment") from e
         mem = off = struct.unpack_from("=I", fs, 36)[0]
-    need(mem > 0 and off > 0 and mem & (mem - 1) == 0 and CHUNK % off == 0,
-         "filesystem did not report supported direct-read alignment")
+    need(
+        mem > 0 and off > 0 and mem & (mem - 1) == 0 and CHUNK % off == 0,
+        "filesystem did not report supported direct-read alignment",
+    )
     return mem, off
 
 
@@ -70,14 +73,14 @@ def extent_flags(fd, size):
         buf = bytearray(32 + 56 * count)
         struct.pack_into("=QQIIII", buf, 0, start, size - start, 0, 0, count, 0)
         fcntl.ioctl(fd, FS_IOC_FIEMAP, buf, True)
-        n, = struct.unpack_from("=I", buf, 20)
+        (n,) = struct.unpack_from("=I", buf, 20)
         need(0 <= n <= count, "invalid FIEMAP response")
         if not n:
             break
         for i in range(n):
             at = 32 + 56 * i
             logical, _, length = struct.unpack_from("=QQQ", buf, at)
-            flags, = struct.unpack_from("=I", buf, at + 40)
+            (flags,) = struct.unpack_from("=I", buf, at + 40)
             need(length > 0 and logical + length > start, "FIEMAP did not advance")
             start = logical + length
             combined |= flags
@@ -88,6 +91,7 @@ def extent_flags(fd, size):
 
 class CachedFile:
     """Map without reading pages, then inspect page-cache residency via mincore."""
+
     def __init__(self, fd, size):
         self.size = size
         self.addr = None
@@ -139,11 +143,15 @@ def exact_direct_sha256(path, size, rate):
         need(not flags & FIEMAP_UNSAFE, f"FIEMAP flags 0x{flags:x} do not support guarded direct reads")
         effective_align = max(mem, PAGE)
         h = hashlib.sha256()
-        with CachedFile(fd, size) as cache, mmap.mmap(-1, CHUNK + effective_align - 1,
-                flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as backing:
+        with (
+            CachedFile(fd, size) as cache,
+            mmap.mmap(
+                -1, CHUNK + effective_align - 1, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+            ) as backing,
+        ):
             base = c.addressof(c.c_char.from_buffer(backing))
             gap = -base % effective_align
-            with memoryview(backing)[gap:gap + CHUNK] as aligned:
+            with memoryview(backing)[gap : gap + CHUNK] as aligned:
                 # Fault and COW each anonymous page before entering Btrfs's
                 # no-fault DIO code. No file pages are touched by this write.
                 c.memset(base + gap, 0, CHUNK)
@@ -151,18 +159,22 @@ def exact_direct_sha256(path, size, rate):
                     started = time.monotonic()
                     n = min(CHUNK, size - at)
                     old = cache.resident(at, n)
-                    with aligned[:((n + offset - 1) // offset * offset)] as buf:
+                    with aligned[: ((n + offset - 1) // offset * offset)] as buf:
                         # An aligned request can legitimately return an unaligned
                         # byte count only at the exact pinned EOF.
                         got = os.preadv(fd, (buf,), at)
                         need(got == n, f"short direct read at {at}: {got} != {n}")
                         h.update(buf[:got])
                     new = cache.resident(at, n)
-                    need(not any(b and not a for a, b in zip(old, new)),
-                         f"O_DIRECT added new page-cache residency at {at}; refusing possible buffered fallback")
+                    need(
+                        not any(b and not a for a, b in zip(old, new)),
+                        f"O_DIRECT added new page-cache residency at {at}; refusing possible buffered fallback",
+                    )
                     time.sleep(max(0.0, n / rate - (time.monotonic() - started)))
-        need(stamp(os.fstat(fd)) == before == stamp(os.stat(path, follow_symlinks=False)),
-             "input identity or extent changed during direct read")
+        need(
+            stamp(os.fstat(fd)) == before == stamp(os.stat(path, follow_symlinks=False)),
+            "input identity or extent changed during direct read",
+        )
         return h.hexdigest()
     finally:
         os.close(fd)

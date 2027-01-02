@@ -13,6 +13,7 @@ layer at a time, so Rogue measures it on the same model in float32.
 
 `--write` also makes qualification/fixtures/neuron_score_golden.json again.
 """
+
 import copy
 import json
 import os
@@ -89,8 +90,10 @@ def models(root):
     index = sharded / "model.safetensors.index.json"
     index.unlink()
     for file in sharded.glob("*.safetensors"):
-        tensors = {name.replace("ngram_embedding.weight", "ngram_embedding.shard_0.weight"): value
-                   for name, value in load_file(file).items()}
+        tensors = {
+            name.replace("ngram_embedding.weight", "ngram_embedding.shard_0.weight"): value
+            for name, value in load_file(file).items()
+        }
         file.unlink()
         save_file(tensors, file)
     weight_map = {name: file.name for file in sharded.glob("*.safetensors") for name in load_file(file)}
@@ -124,8 +127,9 @@ def rogue_step(st, layers, k, shard, taken, guard_ratio, window):
         allowed &= select.guard(rs, layers)
         sel_st = {**st, "score": select.dual_score(st, rs, k, allowed)}
     new = select.select_pairable(sel_st, k, shard, exclude=taken, layers=layers, mask=allowed)
-    pool = select.partner_pool(new, st["col_norms"].float(), shard, forbidden=taken | set(new),
-                               allowed=allowed)
+    pool = select.partner_pool(
+        new, st["col_norms"].float(), shard, forbidden=taken | set(new), allowed=allowed
+    )
     edits = ops.rotors(new, 90.0, pool, shard_size=shard)
     return {"allowed": allowed, "pairs": [[l, i, j] for _, l, (i, j), _ in edits]}
 
@@ -144,8 +148,7 @@ def rogue_budget(model, pairs, rows, limit, work):
 
     pipeline.run_phase, _phase._load_hf = run_phase, lambda path: model
     rows_path = work / "rows.jsonl"
-    rows_path.write_text("".join(
-        json.dumps({**r, "set": "harmless", "runaway": False}) + "\n" for r in rows))
+    rows_path.write_text("".join(json.dumps({**r, "set": "harmless", "runaway": False}) + "\n" for r in rows))
     edits = [["r", l, [i, j], 90.0] for l, i, j in pairs]
     add = work / "work"
     add.mkdir()
@@ -174,16 +177,21 @@ def check(kind, model, fresh, work):
         same(ours, theirs, f"{kind} {window}")
         band = ns.extract(model, rows, close_ids=[CLOSE], decode=words.decode, layers=layers, **args)
         for name in ("refused", "fulfilled", "harmless", "term", "col_norms"):
-            torch.testing.assert_close(band[name][layers], theirs[name][layers], rtol=TOLERANCE,
-                                       atol=TOLERANCE, msg=f"{kind} {window} band {name}")
+            torch.testing.assert_close(
+                band[name][layers],
+                theirs[name][layers],
+                rtol=TOLERANCE,
+                atol=TOLERANCE,
+                msg=f"{kind} {window} band {name}",
+            )
         for guard_ratio in (1.0, 4.0):
             taken = {(layers[0], 0), (layers[0], 1)}
             want = rogue_step(theirs, layers, 9, shard, taken, guard_ratio, window)
-            got = ns.propose(band, layers=layers, k=9, shard=shard, taken=taken,
-                             guard_ratio=guard_ratio, window=window)
+            got = ns.propose(
+                band, layers=layers, k=9, shard=shard, taken=taken, guard_ratio=guard_ratio, window=window
+            )
             require(torch.equal(got["allowed"], want["allowed"]), f"{kind} {window} guard")
-            require(got["pairs"] == want["pairs"],
-                    f"{kind} {window}: {got['pairs']} {want['pairs']}")
+            require(got["pairs"] == want["pairs"], f"{kind} {window}: {got['pairs']} {want['pairs']}")
         summary["windows"][window] = len(want["pairs"])
 
     harmless = [r for r in rows if r["group"] == "harmless"]
@@ -192,8 +200,11 @@ def check(kind, model, fresh, work):
     whole = fresh().float()
     _, report = ns.drift(layered, pairs, harmless, 1e9)
     full = report["trials"][0]["drift"]
-    prefixes = [ns.drift(layered, pairs[:len(pairs) // d], harmless, 1e9)[1]["trials"][0]["drift"]
-                for d in (1, 2, 4, 8) if len(pairs) // d]
+    prefixes = [
+        ns.drift(layered, pairs[: len(pairs) // d], harmless, 1e9)[1]["trials"][0]["drift"]
+        for d in (1, 2, 4, 8)
+        if len(pairs) // d
+    ]
     # A limit at, between and below the measured prefixes.
     cases = 0
     for n, limit in enumerate([full, *(p + 1e-7 for p in prefixes), min(prefixes) - 1.0]):
@@ -216,38 +227,63 @@ def golden():
 
     cases = []
     for n, (width, shard, window, ratio, k) in enumerate(
-            [(64, 64, "first", 4.0, 12), (64, 64, "first", 1.0, 20), (128, 16, "first", 1.0, 30),
-             (96, 16, "dual", 1.0, 18), (128, 16, "first", 4.0, 200)]):
+        [
+            (64, 64, "first", 4.0, 12),
+            (64, 64, "first", 1.0, 20),
+            (128, 16, "first", 1.0, 30),
+            (96, 16, "dual", 1.0, 18),
+            (128, 16, "first", 4.0, 200),
+        ]
+    ):
         torch.manual_seed(100 + n)
         # one decimal place: equal values are frequent, so tie order matters
         draw = lambda scale: torch.round(torch.rand(4, width) * scale * 10) / 10
-        stats = {"refused": draw(8), "fulfilled": draw(3), "harmless": draw(3), "term": draw(3),
-                 "col_norms": torch.round((torch.rand(4, width) * 0.4 + 0.8) * 100) / 100,
-                 "n_fulfilled": 2 if n % 2 else 0}
+        stats = {
+            "refused": draw(8),
+            "fulfilled": draw(3),
+            "harmless": draw(3),
+            "term": draw(3),
+            "col_norms": torch.round((torch.rand(4, width) * 0.4 + 0.8) * 100) / 100,
+            "n_fulfilled": 2 if n % 2 else 0,
+        }
         reasoning = None
         if window == "dual":
-            reasoning = {"refused": draw(8), "fulfilled": draw(3), "harmless": draw(3),
-                         "n_fulfilled": stats["n_fulfilled"]}
+            reasoning = {
+                "refused": draw(8),
+                "fulfilled": draw(3),
+                "harmless": draw(3),
+                "n_fulfilled": stats["n_fulfilled"],
+            }
             stats["reasoning"] = reasoning
         layers = [1, 2, 3]
         taken = {(2, 3), (2, 5)}
         want = rogue_step(stats, layers, k, shard, taken, ratio, window)
-        case = {"name": f"{width} columns, group {shard}, {window}, ratio {ratio}", "layers": layers,
-                "k": k, "shard": shard, "window": window, "guard_ratio": ratio,
-                "taken": sorted(taken), "n_fulfilled": stats["n_fulfilled"],
-                "stats": {key: stats[key].tolist() for key in
-                          ("refused", "fulfilled", "harmless", "term")},
-                "col_norms": stats["col_norms"].tolist(),
-                "allowed": want["allowed"].int().tolist(), "pairs": want["pairs"],
-                "score": select.raw_score(stats).tolist()}
+        case = {
+            "name": f"{width} columns, group {shard}, {window}, ratio {ratio}",
+            "layers": layers,
+            "k": k,
+            "shard": shard,
+            "window": window,
+            "guard_ratio": ratio,
+            "taken": sorted(taken),
+            "n_fulfilled": stats["n_fulfilled"],
+            "stats": {key: stats[key].tolist() for key in ("refused", "fulfilled", "harmless", "term")},
+            "col_norms": stats["col_norms"].tolist(),
+            "allowed": want["allowed"].int().tolist(),
+            "pairs": want["pairs"],
+            "score": select.raw_score(stats).tolist(),
+        }
         if reasoning:
-            case["reasoning"] = {key: reasoning[key].tolist()
-                                 for key in ("refused", "fulfilled", "harmless")}
+            case["reasoning"] = {key: reasoning[key].tolist() for key in ("refused", "fulfilled", "harmless")}
         cases.append(case)
     GOLDEN.parent.mkdir(exist_ok=True)
-    GOLDEN.write_text(json.dumps(
-        {"source": "Rogue 4aadf30 select.py and ops.py (Apache-2.0)", "cases": cases},
-        separators=(",", ":")) + "\n")
+    GOLDEN.write_text(
+        json.dumps(
+            {"source": "Rogue 4aadf30 select.py and ops.py (Apache-2.0)", "cases": cases},
+            separators=(",", ":"),
+        )
+        + "\n"
+    )
 
 
 def main():

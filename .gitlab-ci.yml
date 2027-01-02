@@ -1,0 +1,371 @@
+# GitLab CI runs the same ./check commands as local runs and GitHub Actions.
+# Release pipelines also build and verify Linux x86_64 and aarch64 packages.
+
+default:
+  # ubuntu:24.04 (glibc 2.39, Python 3.12) pinned by digest.
+  image: ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09
+  tags:
+    - docker
+    - linux
+  interruptible: true
+
+variables:
+  DEBIAN_FRONTEND: noninteractive
+  NODE_VERSION: "24.24.0"
+  NODE_X64_SHA256: "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17"
+  NODE_ARM64_SHA256: "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31"
+  CADDY_VERSION: "2.10.2"
+  CADDY_X64_SHA256: "5c218bc34c9197369263da7e9317a83acdbd80ef45d94dca5eff76e727c67cdd"
+  CADDY_ARM64_SHA256: "501e955fa634c5aab63247458c3ac655cfdd6cbf1e0436528f41248451c190ac"
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG =~ /^v/
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "api"
+
+stages:
+  - check
+  - release-verify
+  - release-build
+  - release-bundle
+
+.check_rules: &check_rules
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $RELEASE_DRY_RUN != "1"
+
+.release_rules: &release_rules
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+    - if: ($CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api") && $RELEASE_DRY_RUN == "1"
+
+.install_node: &install_node |
+  arch=$(uname -m)
+  case "$arch" in
+    x86_64) node_arch=x64; node_sha=$NODE_X64_SHA256 ;;
+    aarch64) node_arch=arm64; node_sha=$NODE_ARM64_SHA256 ;;
+    *) echo "unsupported arch: $arch" >&2; exit 1 ;;
+  esac
+  curl -fsSL -o /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"
+  echo "${node_sha}  /tmp/node.tar.xz" | sha256sum -c
+  tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
+  rm -f /tmp/node.tar.xz
+
+.install_rust: &install_rust |
+  su -s /bin/bash ubuntu -c '
+    set -euo pipefail
+    umask 0022
+    curl --proto "=https" --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+    export PATH="$HOME/.cargo/bin:$PATH"
+    cd "'"$CI_PROJECT_DIR"'"
+    rustup toolchain install
+  '
+
+.prep_ubuntu: &prep_ubuntu |
+  umask 0022
+  [ -s /etc/machine-id ] || tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id
+  chmod go-w /builds "$(dirname "$CI_PROJECT_DIR")" || true
+  chmod -R go-w "$CI_PROJECT_DIR"
+  chown -R ubuntu:ubuntu "$CI_PROJECT_DIR"
+  install -d -m 0700 -o ubuntu -g ubuntu /home/ubuntu/tmp
+  install -d -m 0755 -o ubuntu -g ubuntu /home/ubuntu/cargo-target
+
+web-checks:
+  stage: check
+  <<: *check_rules
+  timeout: 45m
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends ca-certificates curl git xz-utils
+    - *install_node
+    - *prep_ubuntu
+    - su -s /bin/bash ubuntu -c 'set -euo pipefail; umask 0022; cd "'"$CI_PROJECT_DIR"'/web"; npm ci'
+    - (cd "$CI_PROJECT_DIR/web" && npx playwright install-deps chromium)
+    - |
+      su -s /bin/bash ubuntu -c '
+        set -euo pipefail
+        umask 0022
+        cd "'"$CI_PROJECT_DIR"'"
+        (cd web && npx playwright install chromium)
+        export BREWERY_JUNIT_DIR="'"$CI_PROJECT_DIR"'/target/reports"
+        export TMPDIR=/home/ubuntu/tmp
+        ./check web-checks
+      '
+  artifacts:
+    when: always
+    reports:
+      junit: target/reports/web-unit.xml
+
+web-flows:
+  stage: check
+  <<: *check_rules
+  timeout: 45m
+  parallel: 5
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends ca-certificates curl git xz-utils
+    - *install_node
+    - *prep_ubuntu
+    - su -s /bin/bash ubuntu -c 'set -euo pipefail; umask 0022; cd "'"$CI_PROJECT_DIR"'/web"; npm ci'
+    - (cd "$CI_PROJECT_DIR/web" && npx playwright install-deps chromium)
+    - |
+      su -s /bin/bash ubuntu -c '
+        set -euo pipefail
+        umask 0022
+        cd "'"$CI_PROJECT_DIR"'"
+        (cd web && npx playwright install chromium)
+        export FLOWS_SHARD="'"$CI_NODE_INDEX/$CI_NODE_TOTAL"'"
+        export TMPDIR="'"$CI_PROJECT_DIR"'/target/tmp"
+        mkdir -p "$TMPDIR"
+        ./check web-flows
+      '
+  artifacts:
+    when: on_failure
+    paths:
+      - target/tmp/brewery-flow-results
+
+rust:
+  stage: check
+  <<: *check_rules
+  timeout: 45m
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl git libsqlite3-dev openssh-server pkg-config python3 python3-venv
+    - install -d -m 0755 /run/sshd
+    - usermod -p '*' ubuntu
+    - python3 -m venv /opt/strata-venv
+    - /opt/strata-venv/bin/pip install --no-cache-dir numpy==2.5.5 zstandard==0.25.0
+    - *prep_ubuntu
+    - *install_rust
+    - |
+      su -s /bin/bash ubuntu -c '
+        set -euo pipefail
+        umask 0022
+        export PATH="$HOME/.cargo/bin:$PATH"
+        export TMPDIR=/home/ubuntu/tmp
+        export CARGO_TARGET_DIR=/home/ubuntu/cargo-target
+        export BREWERY_TEST_PYTHON=/opt/strata-venv/bin/python
+        cd "'"$CI_PROJECT_DIR"'"
+        ./check rust
+      '
+
+tools:
+  stage: check
+  <<: *check_rules
+  timeout: 20m
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl git libjson-c-dev openssl pkg-config python3 python3-venv
+    - python3 -m venv /opt/tools-venv
+    - /opt/tools-venv/bin/pip install --no-cache-dir numpy==2.5.5 h5py==3.16.0 safetensors==0.8.0 tokenizers==0.23.3 tomli-w==1.2.0 pytest==9.0.2 "gguf @ git+https://github.com/ggml-org/llama.cpp@184f6536024668e8908ab8c86033d56708e62b40#subdirectory=gguf-py"
+    - |
+      arch=$(uname -m)
+      case "$arch" in
+        x86_64) caddy_arch=amd64; caddy_sha=$CADDY_X64_SHA256 ;;
+        aarch64) caddy_arch=arm64; caddy_sha=$CADDY_ARM64_SHA256 ;;
+        *) echo "unsupported arch: $arch" >&2; exit 1 ;;
+      esac
+      curl -fsSL -o /tmp/caddy.tar.gz "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_${caddy_arch}.tar.gz"
+      echo "${caddy_sha}  /tmp/caddy.tar.gz" | sha256sum -c
+      tar -xzf /tmp/caddy.tar.gz -C /usr/local/bin caddy
+      rm -f /tmp/caddy.tar.gz
+    - *prep_ubuntu
+    - |
+      su -s /bin/bash ubuntu -c '
+        set -euo pipefail
+        umask 0022
+        export PATH="/opt/tools-venv/bin:$PATH"
+        export TMPDIR=/home/ubuntu/tmp
+        export CADDY=/usr/local/bin/caddy
+        export CI=true
+        cd "'"$CI_PROJECT_DIR"'"
+        ./check tools
+      '
+
+security:
+  stage: check
+  <<: *check_rules
+  timeout: 15m
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends ca-certificates curl git python3 xz-utils
+    - *install_node
+    - *prep_ubuntu
+    - *install_rust
+    - |
+      su -s /bin/bash ubuntu -c '
+        set -euo pipefail
+        umask 0022
+        export PATH="$HOME/.cargo/bin:$PATH"
+        export TMPDIR=/home/ubuntu/tmp
+        export SCAN_BASE="'"${CI_MERGE_REQUEST_DIFF_BASE_SHA:-${CI_COMMIT_BEFORE_SHA:-}}"'"
+        export SCAN_HEAD="'"$CI_COMMIT_SHA"'"
+        cd "'"$CI_PROJECT_DIR"'"
+        ./check security
+      '
+
+coverage:
+  stage: check
+  <<: *check_rules
+  timeout: 45m
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl git libsqlite3-dev openssh-server pkg-config python3 python3-venv xz-utils
+    - install -d -m 0755 /run/sshd
+    - usermod -p '*' ubuntu
+    - *install_node
+    - python3 -m venv /opt/strata-venv
+    - /opt/strata-venv/bin/pip install --no-cache-dir numpy==2.5.5 zstandard==0.25.0
+    - *prep_ubuntu
+    - *install_rust
+    - |
+      su -s /bin/bash ubuntu -c '
+        set -euo pipefail
+        umask 0022
+        export PATH="$HOME/.cargo/bin:$PATH"
+        export TMPDIR=/home/ubuntu/tmp
+        export CARGO_TARGET_DIR=/home/ubuntu/cargo-target
+        export BREWERY_TEST_PYTHON=/opt/strata-venv/bin/python
+        cd "'"$CI_PROJECT_DIR"'"
+        (cd web && npm ci)
+        ./check coverage
+      '
+  artifacts:
+    when: always
+    paths:
+      - target/coverage/rust-cobertura.xml
+      - target/coverage/web/cobertura-coverage.xml
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: target/coverage/rust-cobertura.xml
+
+package:
+  stage: check
+  <<: *check_rules
+  timeout: 30m
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl git libsqlite3-dev pkg-config python3 xz-utils
+    - *install_node
+    - *prep_ubuntu
+    - *install_rust
+    - |
+      su -s /bin/bash ubuntu -c '
+        set -euo pipefail
+        umask 0022
+        export PATH="$HOME/.cargo/bin:$PATH"
+        export TMPDIR=/home/ubuntu/tmp
+        cd "'"$CI_PROJECT_DIR"'"
+        ./check package
+      '
+
+release-verify:
+  stage: release-verify
+  <<: *release_rules
+  timeout: 10m
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends git python3
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        version=$(python3 -B ci/release.py version --tag "$CI_COMMIT_TAG")
+        python3 -B ci/release.py notes "$version" > /dev/null
+      else
+        python3 -B ci/release.py version
+      fi
+
+release-build-x86_64:
+  stage: release-build
+  <<: *release_rules
+  needs: [release-verify]
+  timeout: 35m
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl git libsqlite3-dev pkg-config python3 xz-utils
+    - *install_node
+    - *prep_ubuntu
+    - *install_rust
+    - |
+      su -s /bin/bash ubuntu -c '
+        set -euo pipefail
+        umask 0022
+        export PATH="$HOME/.cargo/bin:$PATH"
+        export TMPDIR=/home/ubuntu/tmp
+        rm -rf /tmp/release-dist
+        cd "'"$CI_PROJECT_DIR"'"
+        python3 -B deploy/package.py build --output /tmp/release-dist ${CI_COMMIT_TAG:+--tag "$CI_COMMIT_TAG"}
+        python3 -B ci/smoke_release.py /tmp/release-dist
+        mkdir -p target/release-dist/x86_64
+        cp /tmp/release-dist/*.tar.gz /tmp/release-dist/*.cdx.json /tmp/release-dist/SHA256SUMS target/release-dist/x86_64/
+      '
+  artifacts:
+    paths:
+      - target/release-dist/x86_64/
+
+release-build-aarch64:
+  stage: release-build
+  <<: *release_rules
+  needs: [release-verify]
+  timeout: 35m
+  script:
+    - |
+      sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+      cat >/etc/apt/sources.list.d/ubuntu-arm64.sources <<'EOF'
+      Types: deb
+      URIs: http://ports.ubuntu.com/ubuntu-ports/
+      Suites: noble noble-updates noble-security
+      Components: main universe
+      Architectures: arm64
+      Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+      EOF
+    - dpkg --add-architecture arm64
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends build-essential ca-certificates curl gcc-aarch64-linux-gnu g++-aarch64-linux-gnu git libsqlite3-dev:arm64 pkg-config python3 xz-utils
+    - *install_node
+    - *prep_ubuntu
+    - *install_rust
+    - |
+      su -s /bin/bash ubuntu -c '
+        set -euo pipefail
+        umask 0022
+        export PATH="$HOME/.cargo/bin:$PATH"
+        export TMPDIR=/home/ubuntu/tmp
+        export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+        export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+        export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+        export PKG_CONFIG_ALLOW_CROSS=1
+        export PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig
+        rm -rf /tmp/release-dist
+        cd "'"$CI_PROJECT_DIR"'"
+        rustup target add aarch64-unknown-linux-gnu
+        python3 -B deploy/package.py build --target aarch64-unknown-linux-gnu --output /tmp/release-dist ${CI_COMMIT_TAG:+--tag "$CI_COMMIT_TAG"}
+        mkdir -p target/release-dist/aarch64
+        cp /tmp/release-dist/*.tar.gz /tmp/release-dist/*.cdx.json /tmp/release-dist/SHA256SUMS target/release-dist/aarch64/
+      '
+  artifacts:
+    paths:
+      - target/release-dist/aarch64/
+
+release-bundle:
+  stage: release-bundle
+  <<: *release_rules
+  needs: [release-build-x86_64, release-build-aarch64]
+  timeout: 10m
+  script:
+    - mkdir -p target/release-dist/combined
+    - cp target/release-dist/x86_64/*.tar.gz target/release-dist/x86_64/*.cdx.json target/release-dist/combined/
+    - cp target/release-dist/aarch64/*.tar.gz target/release-dist/aarch64/*.cdx.json target/release-dist/combined/
+    - cat target/release-dist/x86_64/SHA256SUMS target/release-dist/aarch64/SHA256SUMS | LC_ALL=C sort -k2 > target/release-dist/combined/SHA256SUMS
+    - (cd target/release-dist/combined && sha256sum -c SHA256SUMS)
+  artifacts:
+    paths:
+      - target/release-dist/combined/

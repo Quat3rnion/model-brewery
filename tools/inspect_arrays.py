@@ -24,21 +24,46 @@ MAX_RANK = 32
 PICKLE_BUDGET = 256 << 20
 
 ITEM_SIZES = {
-    "bool": 1, "int8": 1, "uint8": 1, "int16": 2, "uint16": 2, "int32": 4,
-    "uint32": 4, "int64": 8, "uint64": 8, "float16": 2, "float32": 4,
-    "float64": 8, "complex64": 8, "complex128": 16,
-    "bfloat16": 2, "float8_e4m3fn": 1, "float8_e5m2": 1, "float8_e8m0fnu": 1,
+    "bool": 1,
+    "int8": 1,
+    "uint8": 1,
+    "int16": 2,
+    "uint16": 2,
+    "int32": 4,
+    "uint32": 4,
+    "int64": 8,
+    "uint64": 8,
+    "float16": 2,
+    "float32": 4,
+    "float64": 8,
+    "complex64": 8,
+    "complex128": 16,
+    "bfloat16": 2,
+    "float8_e4m3fn": 1,
+    "float8_e5m2": 1,
+    "float8_e8m0fnu": 1,
 }
-NUMPY_ITEM_SIZES = {k: v for k, v in ITEM_SIZES.items() if k not in
-                    ("bfloat16", "float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu")}
+NUMPY_ITEM_SIZES = {
+    k: v
+    for k, v in ITEM_SIZES.items()
+    if k not in ("bfloat16", "float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu")
+}
 STORAGE_DTYPES = {
-    "BoolStorage": "bool", "ByteStorage": "uint8", "CharStorage": "int8",
-    "ShortStorage": "int16", "IntStorage": "int32", "LongStorage": "int64",
-    "HalfStorage": "float16", "BFloat16Storage": "bfloat16",
-    "FloatStorage": "float32", "DoubleStorage": "float64",
-    "ComplexFloatStorage": "complex64", "ComplexDoubleStorage": "complex128",
+    "BoolStorage": "bool",
+    "ByteStorage": "uint8",
+    "CharStorage": "int8",
+    "ShortStorage": "int16",
+    "IntStorage": "int32",
+    "LongStorage": "int64",
+    "HalfStorage": "float16",
+    "BFloat16Storage": "bfloat16",
+    "FloatStorage": "float32",
+    "DoubleStorage": "float64",
+    "ComplexFloatStorage": "complex64",
+    "ComplexDoubleStorage": "complex128",
     "UntypedStorage": "uint8",
-    "float8_e4m3fn": "float8_e4m3fn", "float8_e5m2": "float8_e5m2",
+    "float8_e4m3fn": "float8_e4m3fn",
+    "float8_e5m2": "float8_e5m2",
     "float8_e8m0fnu": "float8_e8m0fnu",
 }
 # The only pickle globals instantiated as real containers; every other global
@@ -48,7 +73,8 @@ SAFE_CONTAINERS = {"OrderedDict", "defaultdict"}
 # Data-only pickle opcode allowlist. Ext opcodes (out-of-band buffers),
 # NEWOBJ(_V2), INST, OBJ, STACK_GLOBAL and deprecated encodings are refused.
 # BUILD is accepted only for a safe container, and its state is discarded.
-ALLOWED_OPCODES = frozenset("""
+ALLOWED_OPCODES = frozenset(
+    """
     PROTO STOP GLOBAL PERSID BINPERSID REDUCE
     EMPTY_TUPLE TUPLE TUPLE1 TUPLE2 TUPLE3
     EMPTY_LIST APPEND APPENDS EMPTY_DICT DICT SETITEM SETITEMS
@@ -57,7 +83,8 @@ ALLOWED_OPCODES = frozenset("""
     BINUNICODE SHORT_BINUNICODE BINUNICODE8 SHORT_BINBYTES BINBYTES BINBYTES8
     BINPUT BINGET MEMOIZE GET
     MARK POP POP_MARK DUP LONG1 BUILD
-""".split())
+""".split()
+)
 
 
 def need(test, message):
@@ -91,8 +118,10 @@ class _Global:
 
 
 def _persistent_load(saved_id):
-    need(isinstance(saved_id, tuple) and len(saved_id) >= 5 and saved_id[0] == "storage",
-         "unexpected torch persistent id")
+    need(
+        isinstance(saved_id, tuple) and len(saved_id) >= 5 and saved_id[0] == "storage",
+        "unexpected torch persistent id",
+    )
     storage_type = saved_id[1]
     need(isinstance(storage_type, _Global), "invalid torch storage type")
     dtype = STORAGE_DTYPES.get(storage_type.tag[1])
@@ -142,8 +171,12 @@ def _interpret_pickle(raw):
                 need(isinstance(target, _Global), "pickle REDUCE on a non-global")
                 if target.tag[1] in SAFE_CONTAINERS and target.tag[0] == "collections":
                     import collections
-                    stack.append(collections.OrderedDict() if target.tag[1] == "OrderedDict"
-                                 else collections.defaultdict())
+
+                    stack.append(
+                        collections.OrderedDict()
+                        if target.tag[1] == "OrderedDict"
+                        else collections.defaultdict()
+                    )
                 else:
                     need(isinstance(args, tuple), "pickle REDUCE without a tuple argument")
                     stack.append(_StubRecord(target.tag, args))
@@ -151,9 +184,13 @@ def _interpret_pickle(raw):
                 # nn.Module.state_dict() sets _metadata this way. Nothing is
                 # restored and no __setstate__ runs: the state is dropped.
                 state = pop()
-                need(bool(stack) and type(stack[-1]).__name__ in SAFE_CONTAINERS
-                     and isinstance(stack[-1], dict) and type(state) is dict,
-                     f"pickle BUILD outside a safe container at {pos}")
+                need(
+                    bool(stack)
+                    and type(stack[-1]).__name__ in SAFE_CONTAINERS
+                    and isinstance(stack[-1], dict)
+                    and type(state) is dict,
+                    f"pickle BUILD outside a safe container at {pos}",
+                )
             elif name == "MARK":
                 marks.append(len(stack))
             elif name == "EMPTY_TUPLE":
@@ -191,8 +228,18 @@ def _interpret_pickle(raw):
                     target[key] = value
             elif name in ("NONE", "NEWTRUE", "NEWFALSE"):
                 stack.append({"NONE": None, "NEWTRUE": True, "NEWFALSE": False}[name])
-            elif name in ("BININT", "BININT1", "BININT2", "LONG1", "BINUNICODE", "SHORT_BINUNICODE",
-                          "BINUNICODE8", "SHORT_BINBYTES", "BINBYTES", "BINBYTES8"):
+            elif name in (
+                "BININT",
+                "BININT1",
+                "BININT2",
+                "LONG1",
+                "BINUNICODE",
+                "SHORT_BINUNICODE",
+                "BINUNICODE8",
+                "SHORT_BINBYTES",
+                "BINBYTES",
+                "BINBYTES8",
+            ):
                 stack.append(arg)
             elif name == "BINPUT":
                 memo[arg] = stack[-1]
@@ -204,7 +251,7 @@ def _interpret_pickle(raw):
             elif name == "POP":
                 pop()
             elif name == "POP_MARK":
-                del stack[marks.pop():]
+                del stack[marks.pop() :]
             elif name == "DUP":
                 stack.append(stack[-1])
     except ValueError as exc:
@@ -226,17 +273,23 @@ class _Spec:
 
 def _tensor_spec(record):
     args = record.args
-    if not (args and isinstance(args[0], StorageRef) and len(args) >= 4
-            and type(args[1]) is int and args[1] >= 0
-            and isinstance(args[2], (tuple, list)) and len(args[2]) <= MAX_RANK
-            and isinstance(args[3], (tuple, list)) and len(args[3]) == len(args[2])):
+    if not (
+        args
+        and isinstance(args[0], StorageRef)
+        and len(args) >= 4
+        and type(args[1]) is int
+        and args[1] >= 0
+        and isinstance(args[2], (tuple, list))
+        and len(args[2]) <= MAX_RANK
+        and isinstance(args[3], (tuple, list))
+        and len(args[3]) == len(args[2])
+    ):
         return None
     dtype, storage = args[0].dtype, args[0]
     # torch.save persists new dtypes as untyped bytes; the dtype rides along as
     # the trailing _rebuild_tensor_v3 metadata argument.
     storage_is_bytes = False
-    if (record.tag[1] == "_rebuild_tensor_v3" and len(args) >= 7
-            and isinstance(args[6], _Global)):
+    if record.tag[1] == "_rebuild_tensor_v3" and len(args) >= 7 and isinstance(args[6], _Global):
         tagged = STORAGE_DTYPES.get(args[6].tag[1])
         if tagged is not None:
             dtype, storage_is_bytes = tagged, True
@@ -255,8 +308,7 @@ def _walk(obj, prefix, out, seen):
             _walk(value, prefix + [str(index)], out, seen)
     elif isinstance(obj, _StubRecord):
         # _rebuild_parameter wraps the tensor record it constructs.
-        if (obj.tag[1] == "_rebuild_parameter" and obj.args
-                and isinstance(obj.args[0], _StubRecord)):
+        if obj.tag[1] == "_rebuild_parameter" and obj.args and isinstance(obj.args[0], _StubRecord):
             _walk(obj.args[0], prefix, out, seen)
             return
         spec = _tensor_spec(obj)
@@ -265,8 +317,7 @@ def _walk(obj, prefix, out, seen):
 
 
 def _shape_bytes(shape, itemsize, member):
-    need(all(type(n) is int and 0 <= n <= MAX_FILE_BYTES for n in shape),
-         f"{member}: invalid tensor shape")
+    need(all(type(n) is int and 0 <= n <= MAX_FILE_BYTES for n in shape), f"{member}: invalid tensor shape")
     total = math.prod(shape)
     need(total * itemsize <= MAX_FILE_BYTES, f"{member}: tensor exceeds size limit")
     return total
@@ -279,7 +330,7 @@ def _extent(spec, storage_elements, member):
     low = high = spec.offset
     for size, stride in zip(shape, strides):
         if size > 0:
-            low += min(0, (size -1) * stride)
+            low += min(0, (size - 1) * stride)
             high += max(0, (size - 1) * stride)
     need(low >= 0 and high < storage_elements, f"{member}: tensor view exceeds its storage")
 
@@ -301,16 +352,23 @@ def _decode(values, dtype):
         return (values.astype(np.uint32) << 16).view(np.float32).tolist()
     if dtype == "float8_e4m3fn":
         exponent, mantissa = (values >> 3) & 0xF, (values & 7).astype(np.float32)
-        out = np.where(exponent == 0, mantissa * np.float32(2.0 ** -9),
-                       (1.0 + mantissa / 8.0) * np.power(np.float32(2.0), (exponent.astype(np.int32) - 7).astype(np.float32)))
+        out = np.where(
+            exponent == 0,
+            mantissa * np.float32(2.0**-9),
+            (1.0 + mantissa / 8.0)
+            * np.power(np.float32(2.0), (exponent.astype(np.int32) - 7).astype(np.float32)),
+        )
         out = np.where((exponent == 15) & (values & 7 == 7), np.float32("nan"), out)
         return np.where((values >> 7) & 1, -out, out).astype(np.float32).tolist()
     if dtype == "float8_e5m2":
         exponent, mantissa = (values >> 2) & 0x1F, (values & 3).astype(np.float32)
-        out = np.where(exponent == 0, mantissa * np.float32(2.0 ** -16),
-                       (1.0 + mantissa / 4.0) * np.power(np.float32(2.0), (exponent.astype(np.int32) - 15).astype(np.float32)))
-        out = np.where(exponent == 31, np.where(mantissa == 0, np.float32("inf"),
-                                                np.float32("nan")), out)
+        out = np.where(
+            exponent == 0,
+            mantissa * np.float32(2.0**-16),
+            (1.0 + mantissa / 4.0)
+            * np.power(np.float32(2.0), (exponent.astype(np.int32) - 15).astype(np.float32)),
+        )
+        out = np.where(exponent == 31, np.where(mantissa == 0, np.float32("inf"), np.float32("nan")), out)
         return np.where((values >> 7) & 1, -out, out).astype(np.float32).tolist()
     if dtype == "float8_e8m0fnu":
         out = np.power(np.float32(2.0), (values.astype(np.int32) - 127).astype(np.float32))
@@ -350,8 +408,7 @@ def _npy_header(stream, member):
         shape, fortran, dtype = np.lib.format.read_array_header_2_0(stream)
     else:
         raise ValueError(f"{member}: unsupported NPY version {version}")
-    need(dtype.names is None and dtype.str in _BASE_DTYPES,
-         f"{member}: unsupported NPY dtype {dtype}")
+    need(dtype.names is None and dtype.str in _BASE_DTYPES, f"{member}: unsupported NPY dtype {dtype}")
     shape = tuple(shape)
     need(len(shape) <= MAX_RANK, f"{member}: NPY rank exceeds limit")
     return dtype, shape, bool(fortran)
@@ -377,7 +434,7 @@ def _npy_values(stream, dtype, shape, fortran, start, count, member):
     raw = stream.read(total * itemsize)
     need(len(raw) == total * itemsize, f"{member}: truncated NPY payload")
     flat = np.ravel(np.frombuffer(raw, dtype=dtype).reshape(shape, order="F"))
-    return _decode(flat[start:start + length], name)
+    return _decode(flat[start : start + length], name)
 
 
 def _inspect_npy(path, tensor, start, count):
@@ -402,17 +459,26 @@ def _inspect_npz(path, tensor, start, count):
         need(len(infos) <= MAX_ENTRIES, "NPZ member count exceeds limit")
         names = [i.filename for i in infos]
         need(len(set(names)) == len(names), "duplicate NPZ members")
-        need(all(n and "/" not in n and "\\" not in n and not n.startswith(("/", "\\"))
-                 and ".." not in n and n.isprintable() and len(n.encode()) <= 4096
-                 for n in names), "unsafe NPZ member name")
+        need(
+            all(
+                n
+                and "/" not in n
+                and "\\" not in n
+                and not n.startswith(("/", "\\"))
+                and ".." not in n
+                and n.isprintable()
+                and len(n.encode()) <= 4096
+                for n in names
+            ),
+            "unsafe NPZ member name",
+        )
         need(sum(i.file_size for i in infos) <= MAX_FILE_BYTES, "NPZ payload exceeds size limit")
         entries = []
         for info in sorted(infos, key=lambda i: i.filename):
             need(info.file_size <= MAX_FILE_BYTES, "NPZ member exceeds size limit")
             with zf.open(info) as stream:
                 dtype, shape, _ = _npy_header(stream, info.filename)
-            entries.append(_entry(info.filename, str(dtype), shape, dtype.itemsize,
-                                  info.filename))
+            entries.append(_entry(info.filename, str(dtype), shape, dtype.itemsize, info.filename))
         if tensor is None:
             return entries
         matches = [e for e in entries if e["name"] == tensor]
@@ -420,8 +486,7 @@ def _inspect_npz(path, tensor, start, count):
         info = next(i for i in infos if i.filename == tensor)
         with zf.open(info) as stream:
             dtype, shape, fortran = _npy_header(stream, tensor)
-            matches[0]["values"] = _npy_values(stream, dtype, shape, fortran,
-                                                start, count, tensor)
+            matches[0]["values"] = _npy_values(stream, dtype, shape, fortran, start, count, tensor)
         return entries
 
 
@@ -437,8 +502,7 @@ def _inspect_torch_zip(path, tensor, start, count):
         filenames = [i.filename for i in infos]
         need(len(set(filenames)) == len(filenames), "duplicate torch zip members")
         names = set(filenames)
-        prefixes = [n[: -len("data.pkl")] for n in names
-                    if n == "data.pkl" or n.endswith("/data.pkl")]
+        prefixes = [n[: -len("data.pkl")] for n in names if n == "data.pkl" or n.endswith("/data.pkl")]
         need(len(prefixes) == 1, "missing data.pkl in torch checkpoint")
         prefix = prefixes[0]
         byteorder = prefix + "byteorder"
@@ -485,8 +549,7 @@ def _inspect_torch_zip(path, tensor, start, count):
                 stream.seek(first * itemsize)
                 raw = stream.read(length * itemsize)
             need(len(raw) == length * itemsize, f"{tensor}: storage payload is truncated")
-            matches[0]["values"] = _decode(np.frombuffer(raw, dtype=_base_dtype(spec.dtype)),
-                                           spec.dtype)
+            matches[0]["values"] = _decode(np.frombuffer(raw, dtype=_base_dtype(spec.dtype)), spec.dtype)
         else:
             raw = zf.read(info)
             arr = np.frombuffer(raw, dtype=_base_dtype(spec.dtype))
@@ -518,8 +581,7 @@ def inspect_weights(path, *, tensor=None, start=0, count=0):
     need(type(start) is int and start >= 0, "start must be a non-negative integer")
     need(type(count) is int and count >= 0, "count must be a non-negative integer")
     need(tensor is None or (isinstance(tensor, str) and tensor), "tensor must be a non-empty name")
-    need(tensor is not None or (start == 0 and count == 0),
-         "start/count require a tensor name")
+    need(tensor is not None or (start == 0 and count == 0), "start/count require a tensor name")
     suffix = path.suffix.lower()
     if suffix == ".npy":
         return _inspect_npy(path, tensor, start, count)

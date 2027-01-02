@@ -4,7 +4,6 @@ Fixtures are synthesised with the stdlib so the reader is exercised without a
 pinned llama.cpp checkout or gguf-py. Run with TMPDIR under /arboretum.
 """
 
-import math
 from pathlib import Path
 import struct
 import subprocess
@@ -61,8 +60,9 @@ def build_hgn(entries, version, identity=b"", alignment=64):
     for (name, store, rank, dims, payload, variant), off in zip(entries, offs):
         nb = name.encode()
         dims4 = tuple(list(dims) + [0] * (4 - len(dims)))
-        table += ENTRY.pack(nb.ljust(96, b"\0"), store, rank, *dims4,
-                            off, len(payload), xor32(payload), variant)
+        table += ENTRY.pack(
+            nb.ljust(96, b"\0"), store, rank, *dims4, off, len(payload), xor32(payload), variant
+        )
     head = HEADER.pack(b"HGN1", version, count, table_off, base, cur, identity.ljust(64, b"\0"))
     head = (head + table).ljust(base, b"\0")
     body, c = b"", base
@@ -117,19 +117,24 @@ class InspectNative(unittest.TestCase):
 
     def test_gguf_decodes_f16_and_bf16(self):
         f16 = struct.pack("<3e", 1.5, -2.0, 0.0)
-        bf16 = struct.pack("<3H", 0x3f80, 0xC000, 0x0000)  # 1.0, -2.0, 0.0
+        bf16 = struct.pack("<3H", 0x3F80, 0xC000, 0x0000)  # 1.0, -2.0, 0.0
         path = self.write("m.gguf", build_gguf([("h", [3], 1, f16), ("b", [3], 30, bf16)]))
         rows = {row["name"]: row for row in inspect_native.inspect_weights(path)}
-        self.assertEqual(inspect_native.inspect_weights(path, tensor="h", start=0, count=3),
-                         [dict(rows["h"], values=[1.5, -2.0, 0.0]), dict(rows["b"])])
-        self.assertEqual(inspect_native.inspect_weights(path, tensor="b", start=0, count=3),
-                         [dict(rows["h"]), dict(rows["b"], values=[1.0, -2.0, 0.0])])
+        self.assertEqual(
+            inspect_native.inspect_weights(path, tensor="h", start=0, count=3),
+            [dict(rows["h"], values=[1.5, -2.0, 0.0]), dict(rows["b"])],
+        )
+        self.assertEqual(
+            inspect_native.inspect_weights(path, tensor="b", start=0, count=3),
+            [dict(rows["h"]), dict(rows["b"], values=[1.0, -2.0, 0.0])],
+        )
 
     def test_gguf_decodes_i64(self):
         data = struct.pack("<3q", -(2**62), 7, 0)
         path = self.write("m.gguf", build_gguf([("i", [3], 27, data)]))
-        self.assertEqual(inspect_native.inspect_weights(path, tensor="i", start=1, count=2)[0]["values"],
-                         [7, 0])
+        self.assertEqual(
+            inspect_native.inspect_weights(path, tensor="i", start=1, count=2)[0]["values"], [7, 0]
+        )
 
     def test_gguf_rejects_quantized_value_decoding(self):
         path = self.write("m.gguf", build_gguf([("q", [32], 2, bytes(18))]))
@@ -162,16 +167,16 @@ class InspectNative(unittest.TestCase):
     def test_hgn_v3_inventory_and_values(self):
         f32 = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
         meta = b"schema-placeholder"
-        entries = [(SCHEMA, METADATA_STORE, 1, (len(meta),), meta, 0),
-                   ("w", GGML_STORE, 2, (2, 2), f32, 0)]
+        entries = [(SCHEMA, METADATA_STORE, 1, (len(meta),), meta, 0), ("w", GGML_STORE, 2, (2, 2), f32, 0)]
         path = self.write("m.hgn", build_hgn(entries, 3, identity=SCHEMA.encode()))
         rows = inspect_native.inspect_weights(path)
         self.assertEqual([r["name"] for r in rows], ["w"])  # SCHEMA entry skipped
         self.assertEqual(rows[0]["dtype"], "F32")
         self.assertEqual(rows[0]["shape"], [2, 2])
         self.assertEqual(rows[0]["bytes"], 16)
-        self.assertEqual(inspect_native.inspect_weights(path, tensor="w", start=0, count=2)[0]["values"],
-                         [1.0, 2.0])
+        self.assertEqual(
+            inspect_native.inspect_weights(path, tensor="w", start=0, count=2)[0]["values"], [1.0, 2.0]
+        )
 
     def test_hgn_v3_rejects_quantized_values(self):
         entries = [("q", GGML_STORE, 1, (32,), bytes(18), 2)]  # Q4_0
@@ -189,10 +194,14 @@ class InspectNative(unittest.TestCase):
         rows = inspect_native.inspect_weights(path)
         self.assertEqual([(r["name"], r["dtype"]) for r in rows], [("w", "F32"), ("i", "I64")])
         by_name = {row["name"]: row for row in rows}
-        self.assertEqual(inspect_native.inspect_weights(path, tensor="w", start=1, count=2),
-                         [dict(by_name["w"], values=[2.0, 3.0]), dict(by_name["i"])])
-        self.assertEqual(inspect_native.inspect_weights(path, tensor="i", start=0, count=1),
-                         [dict(by_name["w"]), dict(by_name["i"], values=[5])])
+        self.assertEqual(
+            inspect_native.inspect_weights(path, tensor="w", start=1, count=2),
+            [dict(by_name["w"], values=[2.0, 3.0]), dict(by_name["i"])],
+        )
+        self.assertEqual(
+            inspect_native.inspect_weights(path, tensor="i", start=0, count=1),
+            [dict(by_name["w"]), dict(by_name["i"], values=[5])],
+        )
 
     def test_hgn_v2_rejects_packed_store_values(self):
         entries = [("q", 7, 1, (64,), bytes(66), 0)]  # (7,0)=Q8G64 packed
@@ -205,14 +214,18 @@ class InspectNative(unittest.TestCase):
     def test_works_as_subprocess_module(self):
         data = struct.pack("<3f", 1.0, 2.0, 3.0)
         path = self.write("m.gguf", build_gguf([("w", [3], 0, data)]))
-        code = ("import sys,json;sys.path.insert(0,%r);"
-                "import inspect_native;"
-                "print(json.dumps(inspect_native.inspect_weights(%r,tensor='w',start=0,count=2)))"
-                % (str(Path(__file__).resolve().parents[1] / "tools"), str(path)))
-        run = subprocess.run([sys.executable, "-I", "-B", "-c", code],
-                             capture_output=True, text=True, timeout=15)
+        code = (
+            "import sys,json;sys.path.insert(0,%r);"
+            "import inspect_native;"
+            "print(json.dumps(inspect_native.inspect_weights(%r,tensor='w',start=0,count=2)))"
+            % (str(Path(__file__).resolve().parents[1] / "tools"), str(path))
+        )
+        run = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", code], capture_output=True, text=True, timeout=15
+        )
         self.assertEqual(run.returncode, 0, run.stderr)
         import json
+
         self.assertEqual(json.loads(run.stdout)[0]["values"], [1.0, 2.0])
 
 

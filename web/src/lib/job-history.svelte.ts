@@ -36,19 +36,32 @@ export class JobHistory {
   /** Rows of the snapshot and of the pages, in submission order. */
   jobs = $derived(mergeJobs(brewery.recent, this.rows));
   /** The controller has more pages. */
-  get hasMore() { return this.#open.length > 0; }
+  get hasMore() {
+    return this.#open.length > 0;
+  }
 
-  constructor(queries: () => JobQuery[], private options: HistoryOptions = {}) {
+  constructor(
+    queries: () => JobQuery[],
+    private options: HistoryOptions = {},
+  ) {
     const { auto = true, all = false, skip } = options;
-    keyed(() => brewery.hasOlder ? JSON.stringify(queries()) : '', (key) => {
-      const abort = this.#abort = new AbortController();
-      this.rows = [];
-      this.error = null;
-      this.busy = false;
-      this.#open = key ? (JSON.parse(key) as JobQuery[]).filter((query) => !skip?.(query, brewery.recent)).map((query) => ({ query, cursor: null })) : [];
-      if (this.#open.length && (all || (typeof auto === 'function' ? auto() : auto))) void this.#read(all ? MAX_PAGES : 1);
-      return () => abort.abort();
-    });
+    keyed(
+      () => (brewery.hasOlder ? JSON.stringify(queries()) : ''),
+      (key) => {
+        const abort = (this.#abort = new AbortController());
+        this.rows = [];
+        this.error = null;
+        this.busy = false;
+        this.#open = key
+          ? (JSON.parse(key) as JobQuery[])
+              .filter((query) => !skip?.(query, brewery.recent))
+              .map((query) => ({ query, cursor: null }))
+          : [];
+        if (this.#open.length && (all || (typeof auto === 'function' ? auto() : auto)))
+          void this.#read(all ? MAX_PAGES : 1);
+        return () => abort.abort();
+      },
+    );
   }
 
   /** Read until a row is new to the page. The first pages can repeat the snapshot. */
@@ -68,13 +81,18 @@ export class JobHistory {
         const open = this.#open;
         // Four requests at a time.
         for (let i = 0; i < open.length; i += 4) {
-          const replies = await Promise.all(open.slice(i, i + 4).map(async ({ query, cursor }) => ({
-            query, reply: await api.jobs({ ...query, cursor, limit: this.options.all ? 200 : this.options.limit ?? 50 },
-              AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)])),
-          })));
+          const replies = await Promise.all(
+            open.slice(i, i + 4).map(async ({ query, cursor }) => ({
+              query,
+              reply: await api.jobs(
+                { ...query, cursor, limit: this.options.all ? 200 : (this.options.limit ?? 50) },
+                AbortSignal.any([abort.signal, AbortSignal.timeout(30_000)]),
+              ),
+            })),
+          );
           if (abort.signal.aborted) return;
           for (const { query, reply } of replies) {
-            const rows = Array.isArray(reply.jobs) ? reply.jobs as JobSummary[] : [];
+            const rows = Array.isArray(reply.jobs) ? (reply.jobs as JobSummary[]) : [];
             const known = new Set(untrack(() => this.rows).map((job) => job.id));
             this.rows = [...this.rows, ...rows.filter((job) => !known.has(job.id))];
             brewery.remember(rows);

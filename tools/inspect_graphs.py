@@ -35,6 +35,7 @@ def need(condition, message):
 
 # --- protobuf subset: chunked varint reading and field walking ----------
 
+
 class View:
     """Read-only window over a byte range of a file descriptor or buffer."""
 
@@ -122,8 +123,7 @@ def decode_varint(data, pos=0):
 
 
 _CRC_TABLE = tuple(
-    (lambda c: [c := (c >> 1) ^ (0x82F63B78 if c & 1 else 0) for _ in range(8)][-1])(i)
-    for i in range(256)
+    (lambda c: [c := (c >> 1) ^ (0x82F63B78 if c & 1 else 0) for _ in range(8)][-1])(i) for i in range(256)
 )
 
 
@@ -155,38 +155,126 @@ def unmask_crc(masked):
 # --- dtype tables ---------------------------------------------------------
 
 ONNX_NAMES = {
-    1: "FLOAT", 2: "UINT8", 3: "INT8", 4: "UINT16", 5: "INT16", 6: "INT32",
-    7: "INT64", 8: "STRING", 9: "BOOL", 10: "FLOAT16", 11: "DOUBLE",
-    12: "UINT32", 13: "UINT64", 14: "COMPLEX64", 15: "COMPLEX128",
-    16: "BFLOAT16", 17: "FLOAT8E4M3FN", 18: "FLOAT8E4M3FNUZ",
-    19: "FLOAT8E5M2", 20: "FLOAT8E5M2FNUZ", 21: "UINT4", 22: "INT4",
-    23: "FLOAT4E2M1", 24: "FLOAT8E8M0", 25: "UINT2", 26: "INT2",
-    27: "FLOAT6E2M3", 28: "FLOAT6E3M2",
+    1: "FLOAT",
+    2: "UINT8",
+    3: "INT8",
+    4: "UINT16",
+    5: "INT16",
+    6: "INT32",
+    7: "INT64",
+    8: "STRING",
+    9: "BOOL",
+    10: "FLOAT16",
+    11: "DOUBLE",
+    12: "UINT32",
+    13: "UINT64",
+    14: "COMPLEX64",
+    15: "COMPLEX128",
+    16: "BFLOAT16",
+    17: "FLOAT8E4M3FN",
+    18: "FLOAT8E4M3FNUZ",
+    19: "FLOAT8E5M2",
+    20: "FLOAT8E5M2FNUZ",
+    21: "UINT4",
+    22: "INT4",
+    23: "FLOAT4E2M1",
+    24: "FLOAT8E8M0",
+    25: "UINT2",
+    26: "INT2",
+    27: "FLOAT6E2M3",
+    28: "FLOAT6E3M2",
 }
 TF_NAMES = {
-    1: "FLOAT", 2: "DOUBLE", 3: "INT32", 4: "UINT8", 5: "INT16", 6: "INT8",
-    7: "STRING", 8: "COMPLEX64", 9: "INT64", 10: "BOOL", 11: "QINT8",
-    12: "QUINT8", 13: "QINT32", 14: "BFLOAT16", 15: "QINT16", 16: "QUINT16",
-    17: "UINT16", 18: "COMPLEX128", 19: "HALF", 20: "RESOURCE",
-    21: "VARIANT", 22: "UINT32", 23: "UINT64", 24: "FLOAT8E5M2",
-    25: "FLOAT8E4M3FN", 26: "FLOAT8E4M3FNUZ", 27: "FLOAT8E4M3B11FNUZ",
-    28: "FLOAT8E5M2FNUZ", 29: "INT4", 30: "UINT4", 31: "INT2", 32: "UINT2",
-    33: "FLOAT4E2M1FN", 34: "FLOAT8E8M0FNU",
+    1: "FLOAT",
+    2: "DOUBLE",
+    3: "INT32",
+    4: "UINT8",
+    5: "INT16",
+    6: "INT8",
+    7: "STRING",
+    8: "COMPLEX64",
+    9: "INT64",
+    10: "BOOL",
+    11: "QINT8",
+    12: "QUINT8",
+    13: "QINT32",
+    14: "BFLOAT16",
+    15: "QINT16",
+    16: "QUINT16",
+    17: "UINT16",
+    18: "COMPLEX128",
+    19: "HALF",
+    20: "RESOURCE",
+    21: "VARIANT",
+    22: "UINT32",
+    23: "UINT64",
+    24: "FLOAT8E5M2",
+    25: "FLOAT8E4M3FN",
+    26: "FLOAT8E4M3FNUZ",
+    27: "FLOAT8E4M3B11FNUZ",
+    28: "FLOAT8E5M2FNUZ",
+    29: "INT4",
+    30: "UINT4",
+    31: "INT2",
+    32: "UINT2",
+    33: "FLOAT4E2M1FN",
+    34: "FLOAT8E8M0FNU",
 }
 BYTES = {
-    "FLOAT": 4, "DOUBLE": 8, "INT32": 4, "UINT32": 4, "UINT8": 1, "INT16": 2,
-    "INT8": 1, "BOOL": 1, "COMPLEX64": 8, "INT64": 8, "QINT8": 1,
-    "QUINT8": 1, "QINT32": 4, "BFLOAT16": 2, "QINT16": 2, "QUINT16": 2,
-    "UINT16": 2, "COMPLEX128": 16, "HALF": 2, "FLOAT16": 2, "UINT64": 8,
-    "FLOAT8E4M3FN": 1, "FLOAT8E4M3FNUZ": 1, "FLOAT8E5M2": 1,
-    "FLOAT8E5M2FNUZ": 1, "FLOAT8E8M0": 1, "FLOAT8E4M3B11FNUZ": 1,
-    "FLOAT8E5M2FNUZ": 1, "FLOAT8E8M0FNU": 1,
+    "FLOAT": 4,
+    "DOUBLE": 8,
+    "INT32": 4,
+    "UINT32": 4,
+    "UINT8": 1,
+    "INT16": 2,
+    "INT8": 1,
+    "BOOL": 1,
+    "COMPLEX64": 8,
+    "INT64": 8,
+    "QINT8": 1,
+    "QUINT8": 1,
+    "QINT32": 4,
+    "BFLOAT16": 2,
+    "QINT16": 2,
+    "QUINT16": 2,
+    "UINT16": 2,
+    "COMPLEX128": 16,
+    "HALF": 2,
+    "FLOAT16": 2,
+    "UINT64": 8,
+    "FLOAT8E4M3FN": 1,
+    "FLOAT8E4M3FNUZ": 1,
+    "FLOAT8E5M2": 1,
+    "FLOAT8E5M2FNUZ": 1,
+    "FLOAT8E8M0": 1,
+    "FLOAT8E4M3B11FNUZ": 1,
+    "FLOAT8E8M0FNU": 1,
 }
-BITS = {"UINT4": 4, "INT4": 4, "FLOAT4E2M1": 4, "FLOAT4E2M1FN": 4,
-        "UINT2": 2, "INT2": 2, "FLOAT6E2M3": 6, "FLOAT6E3M2": 6}
-CODES = {"BOOL": "?", "INT8": "b", "UINT8": "B", "INT16": "h", "UINT16": "H",
-         "INT32": "i", "UINT32": "I", "INT64": "q", "UINT64": "Q",
-         "FLOAT16": "e", "HALF": "e", "FLOAT": "f", "DOUBLE": "d"}
+BITS = {
+    "UINT4": 4,
+    "INT4": 4,
+    "FLOAT4E2M1": 4,
+    "FLOAT4E2M1FN": 4,
+    "UINT2": 2,
+    "INT2": 2,
+    "FLOAT6E2M3": 6,
+    "FLOAT6E3M2": 6,
+}
+CODES = {
+    "BOOL": "?",
+    "INT8": "b",
+    "UINT8": "B",
+    "INT16": "h",
+    "UINT16": "H",
+    "INT32": "i",
+    "UINT32": "I",
+    "INT64": "q",
+    "UINT64": "Q",
+    "FLOAT16": "e",
+    "HALF": "e",
+    "FLOAT": "f",
+    "DOUBLE": "d",
+}
 MAX_BYTES = (1 << 63) - 1
 
 
@@ -219,6 +307,7 @@ def decode_fixed(name, raw, count):
 
 # --- bounded file access --------------------------------------------------
 
+
 def open_regular(path, what):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
@@ -237,17 +326,18 @@ def confined_sidecar(parent, name):
     O_NONBLOCK keeps FIFOs from hanging the reader.
     """
     parts = name.split("/")
-    need(all(part and part not in (".", "..") for part in parts),
-         "sidecar path must stay inside the model directory")
+    need(
+        all(part and part not in (".", "..") for part in parts),
+        "sidecar path must stay inside the model directory",
+    )
     opened, fd = [], None
     try:
         opened.append(os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
         for part in parts[:-1]:
-            opened.append(os.open(part, os.O_RDONLY | os.O_DIRECTORY
-                                  | os.O_NOFOLLOW | os.O_NONBLOCK,
-                                  dir_fd=opened[-1]))
-        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
-                     dir_fd=opened[-1])
+            opened.append(
+                os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=opened[-1])
+            )
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=opened[-1])
     except OSError as error:
         need(False, f"sidecar open failed: {error}")
     finally:
@@ -260,17 +350,20 @@ def confined_sidecar(parent, name):
 
 def memory_view(data):
     """View over an in-memory bytes object (no file descriptor)."""
+
     class Memory(View):
         def read(self, count):
             need(0 <= count <= self.length - self.pos, "truncated protobuf")
-            chunk = data[self.base + self.pos:self.base + self.pos + count]
+            chunk = data[self.base + self.pos : self.base + self.pos + count]
             need(len(chunk) == count, "truncated protobuf")
             self.pos += count
             return chunk
+
     return Memory(-1, 0, len(data))
 
 
 # --- ONNX ---------------------------------------------------------------
+
 
 def parse_external_entry(view):
     """Parse one StringStringEntryProto from external_data."""
@@ -287,8 +380,7 @@ def parse_external_entry(view):
 
 
 def decimal(text, what):
-    need(isinstance(text, str) and text.isdigit() and len(text) <= 19,
-         f"invalid {what}")
+    need(isinstance(text, str) and text.isdigit() and len(text) <= 19, f"invalid {what}")
     return int(text)
 
 
@@ -297,9 +389,18 @@ def parse_onnx_tensor(view):
     # Repeated scalars arrive packed (one range) or one field per element.
     # Skip non-packed payload bytes directly during inventory so large unpacked
     # tensors never buffer megabytes of float/double/int data in RAM.
-    info = {"dims": [], "dtype": None, "name": None, "ranges": {},
-            "external": None, "location": None, "repeated": {}, "loose_bytes": {},
-            "string_ranges": [], "proto_range": (view.base, view.length)}
+    info = {
+        "dims": [],
+        "dtype": None,
+        "name": None,
+        "ranges": {},
+        "external": None,
+        "location": None,
+        "repeated": {},
+        "loose_bytes": {},
+        "string_ranges": [],
+        "proto_range": (view.base, view.length),
+    }
     while view.pos < view.length:
         tag = view.varint()
         number, wire = tag >> 3, tag & 7
@@ -325,8 +426,7 @@ def parse_onnx_tensor(view):
                 info["name"] = view.subview(start, count).read(count).decode("utf-8", "replace")
             elif number == 13:
                 key, value = parse_external_entry(view.subview(start, count))
-                need(info["external"] is None or key not in info["external"],
-                     "duplicate external data key")
+                need(info["external"] is None or key not in info["external"], "duplicate external data key")
                 info["external"] = info["external"] or {}
                 info["external"][key] = value
             elif number in (4, 9, 10):
@@ -421,8 +521,10 @@ def onnx_values(fd, parent, info, dtype, numel, start, count, allow_external):
             offset = decimal(info["external"].get("offset", "0"), "offset")
             length = info["external"].get("length")
             if length is not None:
-                need(decimal(length, "length") == element_bytes(dtype, numel),
-                     "external length disagrees with shape")
+                need(
+                    decimal(length, "length") == element_bytes(dtype, numel),
+                    "external length disagrees with shape",
+                )
             need(offset + element_bytes(dtype, numel) <= size, "external data truncated")
             raw = os.pread(side_fd, count * BYTES[dtype], offset + start * BYTES[dtype])
             need(len(raw) == count * BYTES[dtype], "external data truncated")
@@ -435,8 +537,10 @@ def onnx_values(fd, parent, info, dtype, numel, start, count, allow_external):
         need(payload[1] == numel * width, "raw_data length disagrees with shape")
         view = View(fd, payload[0] + start * width, count * width)
         return decode_fixed(dtype, view.read(count * width), count)
-    for number, wire, kinds, field in ((4, 5, ("FLOAT", "COMPLEX64"), "float_data"),
-                                       (10, 1, ("DOUBLE", "COMPLEX128"), "double_data")):
+    for number, wire, kinds, field in (
+        (4, 5, ("FLOAT", "COMPLEX64"), "float_data"),
+        (10, 1, ("DOUBLE", "COMPLEX128"), "double_data"),
+    ):
         packed, loose_size = info["ranges"].get(number), info["loose_bytes"].get(number)
         if dtype not in kinds or (packed is None and loose_size is None):
             continue
@@ -444,22 +548,23 @@ def onnx_values(fd, parent, info, dtype, numel, start, count, allow_external):
         size = packed[1] if loose_size is None else loose_size
         need(size == numel * width, f"{field} length disagrees with shape")
         if loose_size is not None:
-            raw = _onnx_loose_slice(fd, info["proto_range"], number, wire,
-                                    start * width, (start + count) * width)
+            raw = _onnx_loose_slice(
+                fd, info["proto_range"], number, wire, start * width, (start + count) * width
+            )
             return decode_fixed(dtype, raw, count)
         view = View(fd, packed[0] + start * width, count * width)
         return decode_fixed(dtype, view.read(count * width), count)
     for number, kinds, field in (
-            (5, ("INT32", "INT16", "INT8", "UINT16", "UINT8", "BOOL", "FLOAT16",
-                 "BFLOAT16"), "int32_data"),
-            (7, ("INT64",), "int64_data"),
-            (11, ("UINT32", "UINT64"), "uint64_data")):
+        (5, ("INT32", "INT16", "INT8", "UINT16", "UINT8", "BOOL", "FLOAT16", "BFLOAT16"), "int32_data"),
+        (7, ("INT64",), "int64_data"),
+        (11, ("UINT32", "UINT64"), "uint64_data"),
+    ):
         if not info["repeated"].get(number):
             continue
         need(dtype in kinds, f"{field} cannot hold {dtype}")
         values = _onnx_repeated_varints(fd, info["proto_range"], number)
         need(len(values) == numel, f"{field} length disagrees with shape")
-        window = values[start:start + count]
+        window = values[start : start + count]
         if dtype == "BOOL":
             return [bool(value) for value in window]
         if number == 11:
@@ -487,8 +592,13 @@ def onnx_row(fd, parent, info, tensor, start, count, allow_external):
             need(count >= 1, "count must be at least one")
             strings = onnx_strings(fd, info)
             need(start + count <= len(strings), "slice exceeds tensor")
-            return {"name": name, "dtype": dtype, "shape": list(dims), "bytes": size,
-                    "values": strings[start:start + count]}
+            return {
+                "name": name,
+                "dtype": dtype,
+                "shape": list(dims),
+                "bytes": size,
+                "values": strings[start : start + count],
+            }
         return {"name": name, "dtype": dtype, "shape": list(dims), "bytes": size}
     size = element_bytes(dtype, numel)
     raw = info["ranges"].get(9)
@@ -496,17 +606,20 @@ def onnx_row(fd, parent, info, tensor, start, count, allow_external):
     if tensor is not None and name == tensor:
         need(count >= 1, "count must be at least one")
         need(start + count <= numel, "slice exceeds tensor")
-        return {"name": name, "dtype": dtype, "shape": list(dims), "bytes": size,
-                "values": onnx_values(fd, parent, info, dtype, numel, start, count,
-                                      allow_external)}
+        return {
+            "name": name,
+            "dtype": dtype,
+            "shape": list(dims),
+            "bytes": size,
+            "values": onnx_values(fd, parent, info, dtype, numel, start, count, allow_external),
+        }
     return {"name": name, "dtype": dtype, "shape": list(dims), "bytes": size}
 
 
 def onnx_rows(fd, parent, tensor, start, count, allow_external):
     size = os.fstat(fd).st_size
     model = View(fd, 0, size)
-    graphs = [payload for number, wire, payload in fields(model)
-              if number == 7 and wire == 2]
+    graphs = [payload for number, wire, payload in fields(model) if number == 7 and wire == 2]
     need(len(graphs) == 1, "expected exactly one graph")
     rows = []
     for graph_range in graphs:
@@ -518,16 +631,15 @@ def onnx_rows(fd, parent, tensor, start, count, allow_external):
                 sources = [graph.subview(payload[0], payload[1])]
             else:
                 sparse = graph.subview(payload[0], payload[1])
-                values = [part for field, field_wire, part in fields(sparse)
-                          if field == 1 and field_wire == 2]
+                values = [
+                    part for field, field_wire, part in fields(sparse) if field == 1 and field_wire == 2
+                ]
                 need(len(values) == 1, "sparse initializer without values")
                 sources = [sparse.subview(part[0], part[1]) for part in values]
             for source in sources:
                 info = parse_onnx_tensor(source)
-                rows.append(onnx_row(fd, parent, info, tensor, start, count,
-                                     allow_external))
-    need(tensor is None or any(row["name"] == tensor for row in rows),
-         "unknown tensor")
+                rows.append(onnx_row(fd, parent, info, tensor, start, count, allow_external))
+    need(tensor is None or any(row["name"] == tensor for row in rows), "unknown tensor")
     return rows
 
 
@@ -558,9 +670,9 @@ def block_pairs(block):
         shared, non_shared, value_length = lengths
         need(shared <= len(last), "block key prefix overflow")
         need(pos + non_shared + value_length <= restarts_at, "truncated block entry")
-        key = last[:shared] + bytes(block[pos:pos + non_shared])
+        key = last[:shared] + bytes(block[pos : pos + non_shared])
         pos += non_shared
-        value = bytes(block[pos:pos + value_length])
+        value = bytes(block[pos : pos + value_length])
         pos += value_length
         last = key
         yield key, value
@@ -571,9 +683,11 @@ def table_entries(fd):
     size = os.fstat(fd).st_size
     need(size >= 48, "table file too short")
     footer = os.pread(fd, 48, size - 48)
-    need(int.from_bytes(footer[40:44], "little") == TABLE_MAGIC & 0xFFFFFFFF
-         and int.from_bytes(footer[44:48], "little") == TABLE_MAGIC >> 32,
-         "not a tensor bundle index (bad magic)")
+    need(
+        int.from_bytes(footer[40:44], "little") == TABLE_MAGIC & 0xFFFFFFFF
+        and int.from_bytes(footer[44:48], "little") == TABLE_MAGIC >> 32,
+        "not a tensor bundle index (bad magic)",
+    )
     pos = 0
     for _ in range(2):  # metaindex handle: not needed for inspection
         _, pos = decode_varint(footer, pos)
@@ -603,8 +717,7 @@ def parse_tf_shape(view):
 
 
 def parse_tf_entry(view):
-    info = {"dtype": None, "dims": [], "shard": 0, "offset": 0, "size": 0,
-            "slices": False}
+    info = {"dtype": None, "dims": [], "shard": 0, "offset": 0, "size": 0, "slices": False}
     for number, wire, payload in fields(view):
         if number == 1 and wire == 0:
             info["dtype"] = payload
@@ -633,8 +746,7 @@ def tf_string_values(side_fd, info, numel, start, count):
     if numel == 0:
         need(size == 0, "empty string tensor with nonempty entry")
         return []
-    need(size >= 4 and numel <= size - 4,
-         "string element count exceeds bundle entry size")
+    need(size >= 4 and numel <= size - 4, "string element count exceeds bundle entry size")
     end = offset + size
     pos, lengths, length_packed = offset, [], bytearray()
     while len(lengths) < numel:
@@ -646,13 +758,14 @@ def tf_string_values(side_fd, info, numel, start, count):
         length_packed.extend(struct.pack(widths, value))
     crc = crc32c(length_packed)
     length_bytes = pos - offset
-    need(length_bytes <= size and size - length_bytes >= 4,
-         "string lengths and checksum exceed bundle entry size")
+    need(
+        length_bytes <= size and size - length_bytes >= 4,
+        "string lengths and checksum exceed bundle entry size",
+    )
     raw = os.pread(side_fd, 4, pos)
     need(len(raw) == 4, "truncated length checksum")
     pos += 4
-    need(unmask_crc(struct.unpack("<I", raw)[0]) == (crc ^ 0xFFFFFFFF),
-         "string length checksum mismatch")
+    need(unmask_crc(struct.unpack("<I", raw)[0]) == (crc ^ 0xFFFFFFFF), "string length checksum mismatch")
     crc = 0xFFFFFFFF  # entry-level checksums are not verified; keep the chain warm
     remaining, starts = end - pos, []
     for value in lengths:
@@ -682,22 +795,29 @@ def tf_rows(fd, parent, path, tensor, start, count, allow_external):
     for key, value in entries[1:]:
         info = parse_tf_entry(memory_view(value))
         dtype = TF_NAMES.get(info["dtype"])
-        need(dtype is not None and dtype not in ("RESOURCE", "VARIANT"),
-             "unsupported bundle dtype")
+        need(dtype is not None and dtype not in ("RESOURCE", "VARIANT"), "unsupported bundle dtype")
         name = key.decode("utf-8", "replace")
         numel = math.prod(info["dims"])
         if info["slices"]:
             need(dtype != "STRING", "partitioned STRING tensor unsupported")
-            rows.append({"name": name, "dtype": dtype, "shape": list(info["dims"]),
-                         "bytes": element_bytes(dtype, numel)})
+            rows.append(
+                {
+                    "name": name,
+                    "dtype": dtype,
+                    "shape": list(info["dims"]),
+                    "bytes": element_bytes(dtype, numel),
+                }
+            )
             if tensor is not None and name == tensor:
                 need(count >= 1, "count must be at least one")
                 raise ValueError("partitioned tensor values are not supported")
             continue
         if dtype == "STRING":
             size = info["size"]
-            need((numel == 0 and size == 0) or (size >= 4 and numel <= size - 4),
-                 "string entry size invalid for shape")
+            need(
+                (numel == 0 and size == 0) or (size >= 4 and numel <= size - 4),
+                "string entry size invalid for shape",
+            )
         else:
             size = element_bytes(dtype, numel)
             need(info["size"] == size, "bundle entry size disagrees with shape")
@@ -707,8 +827,7 @@ def tf_rows(fd, parent, path, tensor, start, count, allow_external):
             need(count >= 1, "count must be at least one")
             need(allow_external, "tensor bundle sidecar data not permitted")
             need(info["shard"] < num_shards, "shard outside the bundle")
-            data_name = (f"{path.with_suffix('').name}.data-"
-                         f"{info['shard']:05d}-of-{num_shards:05d}")
+            data_name = f"{path.with_suffix('').name}.data-{info['shard']:05d}-of-{num_shards:05d}"
             side_fd = confined_sidecar(parent, data_name)
             try:
                 if dtype == "STRING":
@@ -717,23 +836,23 @@ def tf_rows(fd, parent, path, tensor, start, count, allow_external):
                 else:
                     need(start + count <= numel, "slice exceeds tensor")
                     width = BYTES[dtype]
-                    need(info["offset"] + info["size"] <= os.fstat(side_fd).st_size,
-                         "tensor data truncated")
+                    need(info["offset"] + info["size"] <= os.fstat(side_fd).st_size, "tensor data truncated")
                     raw = os.pread(side_fd, count * width, info["offset"] + start * width)
                     need(len(raw) == count * width, "tensor data truncated")
                     row["values"] = decode_fixed(dtype, raw, count)
             finally:
                 os.close(side_fd)
-    need(tensor is None or any(row["name"] == tensor for row in rows),
-         "unknown tensor")
+    need(tensor is None or any(row["name"] == tensor for row in rows), "unknown tensor")
     return rows
 
 
 def inspect_weights(path, *, tensor=None, start=0, count=0, allow_external=False):
     """Inventory weights in an ONNX model or TensorFlow V2 bundle index."""
     path = Path(path)
-    need(isinstance(start, int) and start >= 0
-         and isinstance(count, int) and count >= 0, "invalid slice bounds")
+    need(
+        isinstance(start, int) and start >= 0 and isinstance(count, int) and count >= 0,
+        "invalid slice bounds",
+    )
     suffix = path.suffix.lower()
     if suffix == ".onnx":
         fd = open_regular(path, "ONNX model")

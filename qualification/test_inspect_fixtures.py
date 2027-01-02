@@ -6,7 +6,6 @@ do not.
 """
 
 import importlib.util
-import math
 from pathlib import Path
 import sys
 import unittest
@@ -25,8 +24,7 @@ def installed(*names):
 
 
 def values(name, tensor, count):
-    page = portable_inspect.inspect(FIXTURES / name,
-                                    dict(tensor=tensor, start=0, count=count))
+    page = portable_inspect.inspect(FIXTURES / name, dict(tensor=tensor, start=0, count=count))
     return page["tensors"][0]["values"]
 
 
@@ -40,16 +38,17 @@ class OnnxWriter(unittest.TestCase):
 
     def read(self, name, count):
         found = inspect_graphs.inspect_weights(
-            FIXTURES / "initializers.onnx", tensor=name, start=0, count=count)
+            FIXTURES / "initializers.onnx", tensor=name, start=0, count=count
+        )
         return next(row["values"] for row in found if row["name"] == name)
 
     def test_values(self):
         expected = {
             "float": WEIGHT,
-            "int32": [-1, -5, 7],                    # sign-extended varints
-            "int64": [-1, 2**40, 7],                 # packed int64_data
-            "uint64": [1, 2**63],                    # packed uint64_data
-            "int8": [-128, -1, 127],                 # int32_data
+            "int32": [-1, -5, 7],  # sign-extended varints
+            "int64": [-1, 2**40, 7],  # packed int64_data
+            "uint64": [1, 2**63],  # packed uint64_data
+            "int8": [-128, -1, 127],  # int32_data
             "uint8": [0, 255],
             "int16": [-32768, 32767],
             "uint16": [0, 65535],
@@ -71,8 +70,10 @@ class OnnxWriter(unittest.TestCase):
 @installed("numpy")
 class TorchWriter(unittest.TestCase):
     def test_state_dict(self):
-        self.assertEqual({name: row["shape"] for name, row in rows("state_dict.pt").items()},
-                         {"weight": [2, 2], "bias": [2]})
+        self.assertEqual(
+            {name: row["shape"] for name, row in rows("state_dict.pt").items()},
+            {"weight": [2, 2], "bias": [2]},
+        )
         self.assertEqual(values("state_dict.pt", "weight", 4), WEIGHT)
 
     def test_long_integers_and_e5m2_infinity(self):
@@ -90,7 +91,8 @@ class OtherWriters(unittest.TestCase):
         self.check("weight.gguf", "weight")
         # TensorFlow writes the sidecar; only a registered directory may read it.
         found = inspect_graphs.inspect_weights(
-            FIXTURES / "bundle.index", tensor="weight", start=0, count=4, allow_external=True)
+            FIXTURES / "bundle.index", tensor="weight", start=0, count=4, allow_external=True
+        )
         self.assertEqual(found[0]["values"], WEIGHT)
 
     @installed("h5py")

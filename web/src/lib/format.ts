@@ -1,7 +1,13 @@
 import type { Job } from './contract.gen';
 import type { Host, JobState, JobSummary, Model, Progress } from './types';
 
-export const TERMINAL: ReadonlySet<string> = new Set(['succeeded', 'failed', 'cancelled', 'interrupted', 'missing']);
+export const TERMINAL: ReadonlySet<string> = new Set([
+  'succeeded',
+  'failed',
+  'cancelled',
+  'interrupted',
+  'missing',
+]);
 export const ACTIVE: ReadonlySet<string> = new Set(['queued', 'running', 'cancelling']);
 
 export function isTerminal(state: JobState | undefined): boolean {
@@ -59,7 +65,9 @@ export function formatBytes(n: unknown): string {
     value /= 1024;
     unit += 1;
   }
-  return unit === 0 ? `${value} B` : `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${UNITS[unit]}`;
+  return unit === 0
+    ? `${value} B`
+    : `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${UNITS[unit]}`;
 }
 
 /** Fraction 0..1 when the controller reported one; null when progress is unknown. */
@@ -71,10 +79,12 @@ export function progressFraction(p: Progress): number | null {
     if (ratio && Number(ratio[2]) > 0) return clamp01(Number(ratio[1]) / Number(ratio[2]));
     return null;
   }
-  if (typeof p === 'number') return Number.isFinite(p) ? clamp01(p > 1 && p <= 100 ? p / 100 : p) : null;
+  if (typeof p === 'number')
+    return Number.isFinite(p) ? clamp01(p > 1 && p <= 100 ? p / 100 : p) : null;
   if (!p || typeof p !== 'object') return null;
   if (typeof p.fraction === 'number' && Number.isFinite(p.fraction)) return clamp01(p.fraction);
-  if (typeof p.done === 'number' && typeof p.total === 'number' && p.total > 0) return clamp01(p.done / p.total);
+  if (typeof p.done === 'number' && typeof p.total === 'number' && p.total > 0)
+    return clamp01(p.done / p.total);
   return null;
 }
 
@@ -112,13 +122,20 @@ export function hostName(hosts: Host[], id: string | undefined | null): string {
  * reads `capabilities` and shows `reasons`. A missing entry is unknown and
  * treated as not available, with an explanation.
  */
-export function capability(host: Host | undefined, kind: string): { allowed: boolean; reason: string | null } {
+export function capability(
+  host: Host | undefined,
+  kind: string,
+): { allowed: boolean; reason: string | null } {
   if (!host) return { allowed: false, reason: 'Select a host.' };
   const value = host.capabilities?.[kind];
   const reason = host.reasons?.[kind] ?? null;
   if (value === true) return { allowed: true, reason };
-  if (value === false) return { allowed: false, reason: reason ?? `${host.name ?? host.id} cannot run ${kind}.` };
-  return { allowed: false, reason: reason ?? `The controller did not report ${kind} support for ${host.name ?? host.id}.` };
+  if (value === false)
+    return { allowed: false, reason: reason ?? `${host.name ?? host.id} cannot run ${kind}.` };
+  return {
+    allowed: false,
+    reason: reason ?? `The controller did not report ${kind} support for ${host.name ?? host.id}.`,
+  };
 }
 
 export function modelLabel(m: Model | undefined): string {
@@ -132,7 +149,7 @@ const byId = new WeakMap<readonly JobSummary[], Map<string, JobSummary>>();
 export function modelPreset(m: Model, jobs: readonly JobSummary[]): string | null {
   if (m.kind !== 'gguf' || !m.job_id) return null;
   let index = byId.get(jobs);
-  if (!index) byId.set(jobs, index = new Map(jobs.map((job) => [job.id, job])));
+  if (!index) byId.set(jobs, (index = new Map(jobs.map((job) => [job.id, job]))));
   const preset = index.get(m.job_id)?.options?.preset;
   return typeof preset === 'string' && preset ? preset : null;
 }
@@ -141,7 +158,9 @@ export function modelPreset(m: Model, jobs: readonly JobSummary[]): string | nul
 export function entryLabel(m: Model | undefined, jobs: readonly JobSummary[]): string {
   const label = modelLabel(m);
   const preset = m && modelPreset(m, jobs);
-  return preset && !label.toLowerCase().includes(preset.toLowerCase()) ? `${label} · ${preset}` : label;
+  return preset && !label.toLowerCase().includes(preset.toLowerCase())
+    ? `${label} · ${preset}`
+    : label;
 }
 
 export function basename(path: string): string {
@@ -151,7 +170,11 @@ export function basename(path: string): string {
 }
 
 export function shortHash(h: unknown): string {
-  return typeof h === 'string' && h.length > 16 ? `${h.slice(0, 12)}…` : typeof h === 'string' ? h : '—';
+  return typeof h === 'string' && h.length > 16
+    ? `${h.slice(0, 12)}…`
+    : typeof h === 'string'
+      ? h
+      : '—';
 }
 
 /** Controller timestamps are Unix milliseconds; ISO strings are also accepted. */
@@ -197,26 +220,87 @@ export function newestFirst(jobs: JobSummary[]): JobSummary[] {
 }
 
 export const MODEL_KINDS: { value: string; label: string; hint: string }[] = [
-  { value: 'qsa-corpus', label: 'QSA text corpus', hint: 'UTF-8 text file, up to 64 MiB. Register training and held-out files separately on the teacher worker, outside the checkpoint directory.' },
+  {
+    value: 'qsa-corpus',
+    label: 'QSA text corpus',
+    hint: 'UTF-8 text file, up to 64 MiB. Register training and held-out files separately on the teacher worker, outside the checkpoint directory.',
+  },
   { value: 'gguf', label: 'GGUF model', hint: 'A single .gguf file. Compare and trace.' },
-  { value: 'hf', label: 'Hugging Face checkpoint', hint: 'Checkpoint directory. For weight editing, register the directory that contains the SafeTensors index and shards.' },
-  { value: 'safetensors', label: 'SafeTensors file', hint: 'A standalone .safetensors file. For an indexed checkpoint, register its directory as a Hugging Face checkpoint instead.' },
-  { value: 'weights', label: 'Weights (read only)', hint: 'Inspect an HF directory with or without a SafeTensors index, a SafeTensors file, GGUF, HGN, NumPy, PyTorch ZIP, ONNX, HDF5/Keras or a TensorFlow bundle without conversion.' },
-  { value: 'hgn', label: 'HGN model', hint: 'For weight edits, choose a native HGN file. For bundle operations, choose a directory with manifest.json.' },
-  { value: 'brewery-bundle', label: 'Brewery bundle', hint: 'Converted bundle directory with manifest.json.' },
+  {
+    value: 'hf',
+    label: 'Hugging Face checkpoint',
+    hint: 'Checkpoint directory. For weight editing, register the directory that contains the SafeTensors index and shards.',
+  },
+  {
+    value: 'safetensors',
+    label: 'SafeTensors file',
+    hint: 'A standalone .safetensors file. For an indexed checkpoint, register its directory as a Hugging Face checkpoint instead.',
+  },
+  {
+    value: 'weights',
+    label: 'Weights (read only)',
+    hint: 'Inspect an HF directory with or without a SafeTensors index, a SafeTensors file, GGUF, HGN, NumPy, PyTorch ZIP, ONNX, HDF5/Keras or a TensorFlow bundle without conversion.',
+  },
+  {
+    value: 'hgn',
+    label: 'HGN model',
+    hint: 'For weight edits, choose a native HGN file. For bundle operations, choose a directory with manifest.json.',
+  },
+  {
+    value: 'brewery-bundle',
+    label: 'Brewery bundle',
+    hint: 'Converted bundle directory with manifest.json.',
+  },
   { value: 'hgn-v2', label: 'HGN v2 bundle', hint: 'Bundle directory, HGN v2 profile.' },
   { value: 'ht43', label: 'HT43 bundle', hint: 'Bundle directory, HT43 profile.' },
-  { value: 'assets', label: 'Tokenizer and config files', hint: 'Directory with tokenizer and config files. Replaces or supplies them in a conversion.' },
-  { value: 'vision', label: 'Vision tower', hint: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.' },
-  { value: 'ngram', label: 'Engram (n-gram lookup)', hint: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.' },
-  { value: 'mtp', label: 'MTP draft head', hint: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.' },
-  { value: 'imatrix', label: 'GGUF importance matrix (imatrix)', hint: 'llama.cpp imatrix file computed for this source model. Required by IQ1/IQ2 types.' },
-  { value: 'weight-calibration', label: 'Weight calibration split', hint: 'JSON file with activations and targets for one layer, at most 8 MiB and 1,024 rows. Register calibration and held-out data as two entries.' },
-  { value: 'gsm8k-baseline', label: 'GSM8K reference results', hint: 'Scored reference results file.' },
-  { value: 'gsm8k-predictions', label: 'GSM8K source predictions', hint: 'Per-question predictions with provenance.' },
+  {
+    value: 'assets',
+    label: 'Tokenizer and config files',
+    hint: 'Directory with tokenizer and config files. Replaces or supplies them in a conversion.',
+  },
+  {
+    value: 'vision',
+    label: 'Vision tower',
+    hint: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.',
+  },
+  {
+    value: 'ngram',
+    label: 'Engram (n-gram lookup)',
+    hint: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.',
+  },
+  {
+    value: 'mtp',
+    label: 'MTP draft head',
+    hint: 'Role-only safetensors file, indexed safetensors directory, or HGN sidecar.',
+  },
+  {
+    value: 'imatrix',
+    label: 'GGUF importance matrix (imatrix)',
+    hint: 'llama.cpp imatrix file computed for this source model. Required by IQ1/IQ2 types.',
+  },
+  {
+    value: 'weight-calibration',
+    label: 'Weight calibration split',
+    hint: 'JSON file with activations and targets for one layer, at most 8 MiB and 1,024 rows. Register calibration and held-out data as two entries.',
+  },
+  {
+    value: 'gsm8k-baseline',
+    label: 'GSM8K reference results',
+    hint: 'Scored reference results file.',
+  },
+  {
+    value: 'gsm8k-predictions',
+    label: 'GSM8K source predictions',
+    hint: 'Per-question predictions with provenance.',
+  },
 ];
 
-export const BUNDLE_KINDS: ReadonlySet<string> = new Set(['hgn', 'brewery-bundle', 'hgn-v2', 'ht43']);
+export const BUNDLE_KINDS: ReadonlySet<string> = new Set([
+  'hgn',
+  'brewery-bundle',
+  'hgn-v2',
+  'ht43',
+]);
 export const CONVERT_SOURCE_KINDS: ReadonlySet<string> = new Set(['hf', 'gguf', 'hgn']);
 export const EXTRA_INPUT_KINDS = ['assets', 'ngram', 'vision', 'mtp'] as const;
 

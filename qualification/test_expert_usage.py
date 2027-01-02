@@ -16,19 +16,35 @@ def replay():
     trace = {
         "schema_version": 1,
         "model": {
-            "name": "tiny", "architecture": "test-moe", "sha256": "a" * 64,
-            "bytes": 1234, "n_layers": 1, "hidden": 2, "vocab": 6,
-            "n_experts": 3, "top_k": 2,
+            "name": "tiny",
+            "architecture": "test-moe",
+            "sha256": "a" * 64,
+            "bytes": 1234,
+            "n_layers": 1,
+            "hidden": 2,
+            "vocab": 6,
+            "n_experts": 3,
+            "top_k": 2,
         },
         "build": {
-            "lanternfish_version": "0.2.0", "lanternfish_sha256": "b" * 64,
-            "llama_system_info": "CPU", "runtime_libraries": {"/private/lib.so": "c" * 64},
+            "lanternfish_version": "0.2.0",
+            "lanternfish_sha256": "b" * 64,
+            "llama_system_info": "CPU",
+            "runtime_libraries": {"/private/lib.so": "c" * 64},
         },
         "execution": {
-            "backend": "cpu", "requested_gpu_layers": 0, "device": None,
+            "backend": "cpu",
+            "requested_gpu_layers": 0,
+            "device": None,
             "steps": [
-                {"first": i, "n": n, "phase": phase, "gpu_compute_nodes": 0,
-                 "gpu_matmul_nodes": 0, "cpu_matmul_nodes": 2}
+                {
+                    "first": i,
+                    "n": n,
+                    "phase": phase,
+                    "gpu_compute_nodes": 0,
+                    "gpu_matmul_nodes": 0,
+                    "cpu_matmul_nodes": 2,
+                }
                 for i, n, phase in ((0, 2, "prefill"), (2, 1, "decode"))
             ],
         },
@@ -41,13 +57,24 @@ def replay():
         (1, "prefill", None, None),
         (2, "decode", [0, 2], [-0.125, 0.75]),
     ):
-        trace["positions"].append({
-            "position": i, "phase": phase, "logits": [0.0] * 6,
-            "layers": [{
-                "layer": 0, "residual": [0.0, 0.0], "attn_rms": None, "ffn_rms": None,
-                "expert_ids": ids, "expert_weights": weights, "shared_gate": None,
-            }],
-        })
+        trace["positions"].append(
+            {
+                "position": i,
+                "phase": phase,
+                "logits": [0.0] * 6,
+                "layers": [
+                    {
+                        "layer": 0,
+                        "residual": [0.0, 0.0],
+                        "attn_rms": None,
+                        "ffn_rms": None,
+                        "expert_ids": ids,
+                        "expert_weights": weights,
+                        "shared_gate": None,
+                    }
+                ],
+            }
+        )
     return trace
 
 
@@ -64,7 +91,9 @@ class ExpertUsageTest(unittest.TestCase):
     def run_cli(self, *paths):
         return subprocess.run(
             [sys.executable, str(CLI), *map(str, paths)],
-            capture_output=True, text=True, timeout=60,
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
 
     def report(self, *paths):
@@ -79,24 +108,45 @@ class ExpertUsageTest(unittest.TestCase):
         path = self.write(trace)
         report = self.report(path)
         self.assertEqual(report["schema"], "brewery-expert-usage-v1")
-        self.assertEqual(report["traces"], [{
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            "prefill_tokens": 2, "decode_tokens": 1,
-        }])
-        self.assertEqual(report["totals"], {
-            "trace_count": 1, "prefill_tokens": 2, "decode_tokens": 1,
-            "observed_positions": 2, "missing_positions": 1, "selections": 4,
-        })
-        layer, = report["layers"]
+        self.assertEqual(
+            report["traces"],
+            [
+                {
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "prefill_tokens": 2,
+                    "decode_tokens": 1,
+                }
+            ],
+        )
+        self.assertEqual(
+            report["totals"],
+            {
+                "trace_count": 1,
+                "prefill_tokens": 2,
+                "decode_tokens": 1,
+                "observed_positions": 2,
+                "missing_positions": 1,
+                "selections": 4,
+            },
+        )
+        (layer,) = report["layers"]
         self.assertEqual(layer["layer"], 0)
         prefill = layer["prefill"]
         self.assertEqual(prefill["observed_positions"], 1)
         self.assertEqual(prefill["missing_positions"], 1)
         self.assertEqual(prefill["selections"], 2)
-        self.assertEqual(prefill["experts"][0], {
-            "expert": 1, "selections": 1, "observed_positions": 1, "selection_fraction": 1.0,
-            "weight_samples": 1, "weight_sum": 0.0, "weight_mean": 0.0,
-        })
+        self.assertEqual(
+            prefill["experts"][0],
+            {
+                "expert": 1,
+                "selections": 1,
+                "observed_positions": 1,
+                "selection_fraction": 1.0,
+                "weight_samples": 1,
+                "weight_sum": 0.0,
+                "weight_mean": 0.0,
+            },
+        )
         self.assertEqual(layer["decode"]["experts"][0]["weight_mean"], -0.125)
         output = json.dumps(report)
         for private in ("secret prompt", '"/private/lib.so"', '"logits"', '"residual"', '"expert_ids"'):
@@ -110,16 +160,31 @@ class ExpertUsageTest(unittest.TestCase):
         layer = other["positions"][1]["layers"][0]
         layer["expert_ids"], layer["expert_weights"] = [0, 1], [0.125, 0.5]
         report = self.report(first, self.write(other, "other.json"))
-        self.assertEqual(report["totals"], {
-            "trace_count": 2, "prefill_tokens": 4, "decode_tokens": 2,
-            "observed_positions": 5, "missing_positions": 1, "selections": 10,
-        })
+        self.assertEqual(
+            report["totals"],
+            {
+                "trace_count": 2,
+                "prefill_tokens": 4,
+                "decode_tokens": 2,
+                "observed_positions": 5,
+                "missing_positions": 1,
+                "selections": 10,
+            },
+        )
         prefill = report["layers"][0]["prefill"]
         self.assertEqual(prefill["observed_positions"], 3)
-        self.assertEqual(prefill["experts"][1], {
-            "expert": 1, "selections": 2, "observed_positions": 3, "selection_fraction": 2 / 3,
-            "weight_samples": 2, "weight_sum": 0.5, "weight_mean": 0.25,
-        })
+        self.assertEqual(
+            prefill["experts"][1],
+            {
+                "expert": 1,
+                "selections": 2,
+                "observed_positions": 3,
+                "selection_fraction": 2 / 3,
+                "weight_samples": 2,
+                "weight_sum": 0.5,
+                "weight_mean": 0.25,
+            },
+        )
         self.assertEqual(report["layers"][0]["decode"]["experts"][0]["selections"], 2)
 
     def test_dense_and_prefill_only_leave_empty_phase_rows(self):
@@ -132,10 +197,15 @@ class ExpertUsageTest(unittest.TestCase):
             pos["layers"][0].update(expert_ids=None, expert_weights=None)
         layer = self.report(self.write(trace))["layers"][0]
         for phase, missing in (("prefill", 2), ("decode", 0)):
-            self.assertEqual(layer[phase], {
-                "observed_positions": 0, "missing_positions": missing,
-                "selections": 0, "experts": [],
-            })
+            self.assertEqual(
+                layer[phase],
+                {
+                    "observed_positions": 0,
+                    "missing_positions": missing,
+                    "selections": 0,
+                    "experts": [],
+                },
+            )
 
     def assert_invalid(self, *paths, message):
         result = self.run_cli(*paths)
@@ -199,10 +269,17 @@ class ExpertUsageTest(unittest.TestCase):
     def test_real_lanternfish_cpu_fixtures(self):
         root = Path(os.environ["BREWERY_EXPERT_USAGE_FIXTURES"])
         moe = self.report(root / "moe.cpu.json")
-        self.assertEqual(moe["totals"], {
-            "trace_count": 1, "prefill_tokens": 3, "decode_tokens": 2,
-            "observed_positions": 120, "missing_positions": 0, "selections": 960,
-        })
+        self.assertEqual(
+            moe["totals"],
+            {
+                "trace_count": 1,
+                "prefill_tokens": 3,
+                "decode_tokens": 2,
+                "observed_positions": 120,
+                "missing_positions": 0,
+                "selections": 960,
+            },
+        )
         for phase, observed in (("prefill", 3), ("decode", 2)):
             layer = moe["layers"][0][phase]
             by_expert = {row["expert"]: row["selections"] for row in layer["experts"]}

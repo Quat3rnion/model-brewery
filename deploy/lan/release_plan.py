@@ -59,17 +59,21 @@ def sha256(path):
 def release_identity(release):
     """Check a release directory. Return its revision and {name: digest}."""
     revision = (release / "REVISION").read_text().strip()
-    require(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision),
-            "REVISION must be a Git commit SHA.")
+    require(re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision), "REVISION must be a Git commit SHA.")
     checks = {}
     for line in (release / "SHA256SUMS").read_text().splitlines():
         match = re.fullmatch(r"([0-9a-f]{64}) [ *](?:\./)?([A-Za-z0-9_.+/-]+)", line)
         require(match, "Invalid SHA256SUMS line.")
         digest, name = match.groups()
         path = release / name
-        require(not Path(name).is_absolute() and path.resolve(strict=True) == path
-                and path.is_relative_to(release) and path.is_file() and name not in checks,
-                "SHA256SUMS entries must name distinct regular files inside the release.")
+        require(
+            not Path(name).is_absolute()
+            and path.resolve(strict=True) == path
+            and path.is_relative_to(release)
+            and path.is_file()
+            and name not in checks,
+            "SHA256SUMS entries must name distinct regular files inside the release.",
+        )
         require(sha256(path) == digest, f"Checksum does not match: {name}")
         checks[name] = digest
     for tree in CHECKED_TREES:
@@ -81,9 +85,10 @@ def release_identity(release):
         require(name in checks, f"SHA256SUMS does not list {name}.")
     for name in ("bin/brewery", "bin/brewery-dispatch"):
         meta = (release / name).stat()
-        require(os.access(release / name, os.X_OK) and meta.st_uid == os.getuid()
-                and not meta.st_mode & 0o022,
-                f"{name} must be an executable of this user without group or other write permission.")
+        require(
+            os.access(release / name, os.X_OK) and meta.st_uid == os.getuid() and not meta.st_mode & 0o022,
+            f"{name} must be an executable of this user without group or other write permission.",
+        )
     check_editor_package(release, checks)
     return revision, checks
 
@@ -99,9 +104,12 @@ def check_editor_package(release, checks):
             if (pin := checks.get(f"bin/{name}")) is None:
                 continue
             member = next((entry for entry in tar.getmembers() if entry.name == name), None)
-            require(member is not None and member.isfile()
-                    and hashlib.file_digest(tar.extractfile(member), "sha256").hexdigest() == pin,
-                    f"editor.tar holds other {name} than bin/{name}. Build the package again.")
+            require(
+                member is not None
+                and member.isfile()
+                and hashlib.file_digest(tar.extractfile(member), "sha256").hexdigest() == pin,
+                f"editor.tar holds other {name} than bin/{name}. Build the package again.",
+            )
 
 
 def _copy_verified(source_path, target_path, expected_sha=None):
@@ -126,9 +134,10 @@ def install(source, destination, checks, *, verified_source=False):
     """
     if source == destination:
         if not verified_source:
-            require(release_identity(destination)[1] == checks,
-                    f"{destination} holds other files. Do not change an installed release: "
-                    "build a new revision.")
+            require(
+                release_identity(destination)[1] == checks,
+                f"{destination} holds other files. Do not change an installed release: build a new revision.",
+            )
         return
     if not destination.exists():
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -143,9 +152,10 @@ def install(source, destination, checks, *, verified_source=False):
         finally:
             shutil.rmtree(stage, ignore_errors=True)
         return
-    require(release_identity(destination)[1] == checks,
-            f"{destination} holds other files. Do not change an installed release: "
-            "build a new revision.")
+    require(
+        release_identity(destination)[1] == checks,
+        f"{destination} holds other files. Do not change an installed release: build a new revision.",
+    )
 
 
 def has(checks, name):
@@ -214,7 +224,7 @@ class Planner:
         """The new name for a path that must not stay, or None."""
         for old, new in self.rebinds:
             if within(path, old):
-                return new + path[len(old.rstrip("/")):]
+                return new + path[len(old.rstrip("/")) :]
         root = release_root(path)
         if root and has(self.checks, name := os.path.relpath(path, root)):
             return self.release_path(name)
@@ -258,7 +268,8 @@ class Planner:
             elif current.get(name):
                 self.refusals.append(
                     f"{name}: the release has no {place}. Add it to the release, "
-                    f"pass --set {name}=PATH, or pass --drop {name} to turn it off.")
+                    f"pass --set {name}=PATH, or pass --drop {name} to turn it off."
+                )
                 bound[name] = current[name]
         for name, value in self.sets.items():
             if not self.exists(value):
@@ -275,8 +286,12 @@ class Planner:
                 self.refusals.append(f"{name}: cannot read {path}.")
         final = {k: v for k, v in current.items() if k not in drops} | bound
         for name, value in final.items():
-            if (name.startswith("BREWERY_") and value.startswith("/") and name != CONFIG
-                    and (reason := self.places.problem(value))):
+            if (
+                name.startswith("BREWERY_")
+                and value.startswith("/")
+                and name != CONFIG
+                and (reason := self.places.problem(value))
+            ):
                 if not any(line.startswith(f"{name}:") for line in self.refusals):
                     self.refusals.append(f"{name}: {value}: {reason}.")
         return final, bound
@@ -310,7 +325,7 @@ class Planner:
         source = path
         for old, new in self.rebinds:
             if within(path, old):
-                source = new + path[len(old.rstrip("/")):]
+                source = new + path[len(old.rstrip("/")) :]
                 break
         try:
             config = self.read(source)

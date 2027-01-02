@@ -1,4 +1,5 @@
 """Tiny HGN fixture with zero layer writes and a known embedding row."""
+
 import json
 from pathlib import Path
 import struct
@@ -10,7 +11,8 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 import torch
 from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-    Qwen4ExpTextDecoderLayer, Qwen4ExpTextGatedResidual,
+    Qwen4ExpTextDecoderLayer,
+    Qwen4ExpTextGatedResidual,
 )
 
 sys.path.insert(0, str(Path(__file__).parent / "hgn_trace"))
@@ -20,7 +22,9 @@ from wsp.hgn import C, H
 
 def write_hgn(path, weights, *, canonical=False):
     header_size = 104 if canonical else 128
-    offset = data_start = (header_size + 160 * len(weights) + 63) & ~63 if canonical else 128 + 160 * len(weights)
+    offset = data_start = (
+        (header_size + 160 * len(weights) + 63) & ~63 if canonical else 128 + 160 * len(weights)
+    )
     table = []
     payload = []
     for name, (store, variant, shape, data) in weights.items():
@@ -32,25 +36,48 @@ def write_hgn(path, weights, *, canonical=False):
         payload.append(padded)
         offset += len(padded)
     header = struct.pack("<IIQQQQ", 0x314E4748, 2, len(table), header_size, data_start, offset)
-    path.write_bytes((header + b"fixture".ljust(header_size - len(header), b"\0") + b"".join(table))
-                     .ljust(data_start, b"\0") + b"".join(payload))
+    path.write_bytes(
+        (header + b"fixture".ljust(header_size - len(header), b"\0") + b"".join(table)).ljust(
+            data_start, b"\0"
+        )
+        + b"".join(payload)
+    )
 
 
-def fixture(path, *, embedding_rows=None, tokenizer=None, writers=False, qsa=False,
-            marker=False, editable=False):
+def fixture(
+    path, *, embedding_rows=None, tokenizer=None, writers=False, qsa=False, marker=False, editable=False
+):
     vocab = len(embedding_rows) if embedding_rows is not None else 4
-    raw = {"model_type": "qwen4_exp_text", "num_hidden_layers": 2, "hidden_size": 128,
-           "vocab_size": vocab, "hc_count": 4, "hc_lowrank": 16,
-           "linear_key_head_dim": 16, "linear_value_head_dim": 16,
-           "linear_num_value_heads": 2, "linear_num_key_heads": 1,
-           "moe_intermediate_size": 128, "shared_expert_intermediate_size": 128,
-           "num_experts": 2, "num_experts_per_tok": 1,
-           "layer_types": ["linear_attention", "linear_attention"], "ple_layer_ids": [],
-           "head_dim": 16, "num_attention_heads": 2, "num_key_value_heads": 1}
+    raw = {
+        "model_type": "qwen4_exp_text",
+        "num_hidden_layers": 2,
+        "hidden_size": 128,
+        "vocab_size": vocab,
+        "hc_count": 4,
+        "hc_lowrank": 16,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "linear_num_value_heads": 2,
+        "linear_num_key_heads": 1,
+        "moe_intermediate_size": 128,
+        "shared_expert_intermediate_size": 128,
+        "num_experts": 2,
+        "num_experts_per_tok": 1,
+        "layer_types": ["linear_attention", "linear_attention"],
+        "ple_layer_ids": [],
+        "head_dim": 16,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+    }
     if qsa:
-        raw.update(layer_types=["linear_attention", "full_attention"], indexer_n_heads=2,
-                   indexer_kv_heads=1, indexer_head_dim=16, indexer_budget=512,
-                   indexer_compress_ratio=4)
+        raw.update(
+            layer_types=["linear_attention", "full_attention"],
+            indexer_n_heads=2,
+            indexer_kv_heads=1,
+            indexer_head_dim=16,
+            indexer_budget=512,
+            indexer_compress_ratio=4,
+        )
     if marker:
         raw["eos_token_id"] = 3
     cfg = path / "config.json"
@@ -67,8 +94,7 @@ def fixture(path, *, embedding_rows=None, tokenizer=None, writers=False, qsa=Fal
         codebook = np.array([0, 1, -1, 2, -2, 4, -4] + [0] * 9, "<f4")
         codes = {value: index for index, value in enumerate(codebook[:7])}
         # Put x and y in the first two coordinates. All other coordinates are zero.
-        packed = b"".join(bytes([codes[x] | codes[y] << 4]) + bytes(63)
-                          for x, y in embedding_rows)
+        packed = b"".join(bytes([codes[x] | codes[y] << 4]) + bytes(63) for x, y in embedding_rows)
     embedding = codebook.tobytes() + packed + np.ones((vocab, 8), "<f2").tobytes()
     weights = {
         "embed_tokens.weight": (5, 2, (vocab, 128), embedding),
@@ -91,8 +117,14 @@ def fixture(path, *, embedding_rows=None, tokenizer=None, writers=False, qsa=Fal
                 shape = (2, outputs, 128)
                 weights[experts + name + ".weight"] = (23, 128, shape, bytes(2 * outputs * 66))
                 for suffix, width in ((".suh", 128), (".svh", outputs)):
-                    weights[experts + name + suffix] = (2 if editable else 99, 0, (width,), np.ones(width, "<f2").tobytes())
+                    weights[experts + name + suffix] = (
+                        2 if editable else 99,
+                        0,
+                        (width,),
+                        np.ones(width, "<f2").tobytes(),
+                    )
     if writers:
+
         def f32(name, values):
             weights[name] = (99, 0, values.shape, values.astype("<f4").tobytes())
 
@@ -109,7 +141,11 @@ def fixture(path, *, embedding_rows=None, tokenizer=None, writers=False, qsa=Fal
                 matrix[:, 128, 0] = 1
             codes, scales = C.i4r_encode_rot(C.i4r_rotate(matrix, np.ones(128, "f"), np.ones(outputs, "f")))
             weights[root + f"mlp.experts.{name}.weight"] = (
-                23, 128, matrix.shape, codes.tobytes() + scales.astype("<f2").tobytes())
+                23,
+                128,
+                matrix.shape,
+                codes.tobytes() + scales.astype("<f2").tobytes(),
+            )
     if marker:
         model_head = np.zeros((vocab, 128), "<f4")
         model_head[3, 0] = -3
@@ -139,7 +175,10 @@ def fixture(path, *, embedding_rows=None, tokenizer=None, writers=False, qsa=Fal
         expert[:, :, 0] = 1 / 8
         codes, scales = C.i4r_encode_rot(expert)
         weights[root + "mlp.experts.down_proj.weight"] = (
-            23, 128, expert.shape, codes.tobytes() + scales.astype("<f2").tobytes(),
+            23,
+            128,
+            expert.shape,
+            codes.tobytes() + scales.astype("<f2").tobytes(),
         )
         matrix(shared + "gate_proj.weight", np.eye(128) / 4)
         matrix(shared + "up_proj.weight", np.eye(128) / 4)

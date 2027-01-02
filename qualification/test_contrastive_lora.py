@@ -137,9 +137,7 @@ class TestLossAndProgressMath(unittest.TestCase):
 
     def test_kl_and_contrastive_loss_pure_python(self) -> None:
         ref_neg = [[2.0, 0.5, -1.0, 0.0]]
-        self.assertAlmostEqual(
-            cl.compute_kl_divergence_lists(ref_neg, ref_neg), 0.0, places=9
-        )
+        self.assertAlmostEqual(cl.compute_kl_divergence_lists(ref_neg, ref_neg), 0.0, places=9)
         shifted_neg = [[-1.0, 2.5, 0.5, 0.0]]
         kl_pos = cl.compute_kl_divergence_lists(shifted_neg, ref_neg)
         self.assertGreater(kl_pos, 0.1)
@@ -198,9 +196,7 @@ class TestLossAndProgressMath(unittest.TestCase):
 
         # Gradients flow cleanly through both contrastive and KL terms.
         pi_neg_grad = shifted_neg.clone().requires_grad_(True)
-        total, _, _ = cl.compute_contrastive_kl_loss(
-            pi_same, ref_pos, pi_neg_grad, ref_neg, kl_beta=0.5
-        )
+        total, _, _ = cl.compute_contrastive_kl_loss(pi_same, ref_pos, pi_neg_grad, ref_neg, kl_beta=0.5)
         total.backward()
         self.assertIsNotNone(pi_same.grad)
         self.assertIsNotNone(pi_neg_grad.grad)

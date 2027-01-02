@@ -23,6 +23,7 @@ import inspect_arrays  # noqa: E402
 
 # --- torch-style pickle fixtures ------------------------------------------------
 
+
 def _rebuild_tensor_v2(*args, **kwargs):
     raise AssertionError("pickle code was executed")
 
@@ -69,12 +70,27 @@ def storage_class(name):
     return cls
 
 
-STORAGE_CLASSES = {name: storage_class(name) for name in (
-    "BoolStorage", "ByteStorage", "CharStorage", "ShortStorage", "IntStorage",
-    "LongStorage", "HalfStorage", "BFloat16Storage", "FloatStorage",
-    "DoubleStorage", "ComplexFloatStorage", "ComplexDoubleStorage",
-    "float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu", "UntypedStorage",
-)}
+STORAGE_CLASSES = {
+    name: storage_class(name)
+    for name in (
+        "BoolStorage",
+        "ByteStorage",
+        "CharStorage",
+        "ShortStorage",
+        "IntStorage",
+        "LongStorage",
+        "HalfStorage",
+        "BFloat16Storage",
+        "FloatStorage",
+        "DoubleStorage",
+        "ComplexFloatStorage",
+        "ComplexDoubleStorage",
+        "float8_e4m3fn",
+        "float8_e5m2",
+        "float8_e8m0fnu",
+        "UntypedStorage",
+    )
+}
 
 
 class StorageMarker:
@@ -94,8 +110,7 @@ class TorchPickler(pickle.Pickler):
 class TensorProxy:
     """Pickle stand-in mirroring torch._utils._rebuild_tensor_v2 arguments."""
 
-    def __init__(self, marker, offset, shape, strides, rebuild="_rebuild_tensor_v2",
-                 metadata=None):
+    def __init__(self, marker, offset, shape, strides, rebuild="_rebuild_tensor_v2", metadata=None):
         args = (marker, offset, tuple(shape), tuple(strides), False, None)
         if rebuild == "_rebuild_tensor_v3":
             args += (metadata,)
@@ -137,8 +152,9 @@ def sparse_npy(shape, payload):
     """A v1.0 NPY header declaring a huge array with a truncated payload."""
     header = f"{{'descr': '<f4', 'fortran_order': False, 'shape': {shape!r}}}"
     pad = (-(12 + len(header))) % 64
-    return (b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header) + pad)
-            + header.encode() + b" " * pad + payload)
+    return (
+        b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header) + pad) + header.encode() + b" " * pad + payload
+    )
 
 
 def tensor(proxy_marker, offset, shape, strides, rebuild="_rebuild_tensor_v2", metadata=None):
@@ -176,8 +192,7 @@ class InspectWeights(unittest.TestCase):
         path = self.root / "layer.npy"
         np.save(path, np.array([[1.5, -2.25, 3.0], [4.0, 5.5, -6.125]], dtype=np.float32))
         entries = inspect_arrays.inspect_weights(path)
-        self.assertEqual(entries, [{"name": "layer", "dtype": "float32",
-                                    "shape": [2, 3], "bytes": 24}])
+        self.assertEqual(entries, [{"name": "layer", "dtype": "float32", "shape": [2, 3], "bytes": 24}])
         full = inspect_arrays.inspect_weights(path, tensor="layer")
         self.assertEqual(full[0]["values"], [1.5, -2.25, 3.0, 4.0, 5.5, -6.125])
         sliced = inspect_arrays.inspect_weights(path, tensor="layer", start=2, count=3)
@@ -209,14 +224,19 @@ class InspectWeights(unittest.TestCase):
         weights = np.array([[1.5, -2.5], [3.0, 4.25]], dtype=np.float32)
         counter = np.array([7, -9], dtype=np.int64)
         storages = {"0": weights.tobytes(), "1": counter.tobytes()}
-        obj = {"layer.weight": tensor(StorageMarker("FloatStorage", "0", 4), 0, (2, 2), (2, 1)),
-               "step": tensor(StorageMarker("LongStorage", "1", 2), 0, (2,), (1,))}
+        obj = {
+            "layer.weight": tensor(StorageMarker("FloatStorage", "0", 4), 0, (2, 2), (2, 1)),
+            "step": tensor(StorageMarker("LongStorage", "1", 2), 0, (2,), (1,)),
+        }
         write_pt(path, obj, storages)
         entries = inspect_arrays.inspect_weights(path)
-        self.assertEqual(entries, [
-            {"name": "layer.weight", "dtype": "float32", "shape": [2, 2], "bytes": 16},
-            {"name": "step", "dtype": "int64", "shape": [2], "bytes": 16},
-        ])
+        self.assertEqual(
+            entries,
+            [
+                {"name": "layer.weight", "dtype": "float32", "shape": [2, 2], "bytes": 16},
+                {"name": "step", "dtype": "int64", "shape": [2], "bytes": 16},
+            ],
+        )
         # The fixture rebuild functions raise when executed; a clean result proves
         # the reader ran no pickle code and imported no torch.
         got = inspect_arrays.inspect_weights(path, tensor="layer.weight")
@@ -229,8 +249,10 @@ class InspectWeights(unittest.TestCase):
         bf16 = struct.pack("<4H", 0x3FC0, 0xC000, 0x4000, 0x3F80)  # 1.5, -2, 2, 1
         f8 = bytes([0x3C, 0xC0, 0x00, 0x7F])  # 1.5, -2, 0, NaN
         storages = {"0": bf16, "1": f8}
-        obj = {"b": tensor(StorageMarker("BFloat16Storage", "0", 4), 0, (2, 2), (2, 1)),
-               "f": tensor(StorageMarker("float8_e4m3fn", "1", 4), 0, (4,), (1,))}
+        obj = {
+            "b": tensor(StorageMarker("BFloat16Storage", "0", 4), 0, (2, 2), (2, 1)),
+            "f": tensor(StorageMarker("float8_e4m3fn", "1", 4), 0, (4,), (1,)),
+        }
         write_pt(path, obj, storages)
         entries = inspect_arrays.inspect_weights(path)
         self.assertEqual([e["dtype"] for e in entries], ["bfloat16", "float8_e4m3fn"])
@@ -242,6 +264,7 @@ class InspectWeights(unittest.TestCase):
         self.assertEqual(got_b, [1.5, -2.0, 2.0, 1.0])
         self.assertEqual(got_f[:3], [1.5, -2.0, 0.0])
         import math
+
         self.assertTrue(math.isnan(got_f[3]))
 
     def test_pt_parameter_and_untyped_float8_storage(self):
@@ -252,18 +275,25 @@ class InspectWeights(unittest.TestCase):
         f8 = bytes([0x3C, 0xC0])  # 1.5, -2.0 in float8_e4m3fn
         storages = {"0": weights.tobytes(), "1": f8}
         obj = {
-            "head.weight": ParameterProxy(tensor(StorageMarker("FloatStorage", "0", 2),
-                                                 0, (2,), (1,))),
-            "f8": tensor(StorageMarker("UntypedStorage", "1", 2), 0, (2,), (1,),
-                         rebuild="_rebuild_tensor_v3",
-                         metadata=STORAGE_CLASSES["float8_e4m3fn"]),
+            "head.weight": ParameterProxy(tensor(StorageMarker("FloatStorage", "0", 2), 0, (2,), (1,))),
+            "f8": tensor(
+                StorageMarker("UntypedStorage", "1", 2),
+                0,
+                (2,),
+                (1,),
+                rebuild="_rebuild_tensor_v3",
+                metadata=STORAGE_CLASSES["float8_e4m3fn"],
+            ),
         }
         write_pt(path, obj, storages)
         entries = inspect_arrays.inspect_weights(path)
-        self.assertEqual(entries, [
-            {"name": "f8", "dtype": "float8_e4m3fn", "shape": [2], "bytes": 2},
-            {"name": "head.weight", "dtype": "float32", "shape": [2], "bytes": 8},
-        ])
+        self.assertEqual(
+            entries,
+            [
+                {"name": "f8", "dtype": "float8_e4m3fn", "shape": [2], "bytes": 2},
+                {"name": "head.weight", "dtype": "float32", "shape": [2], "bytes": 8},
+            ],
+        )
         got = [e for e in inspect_arrays.inspect_weights(path, tensor="f8") if e["name"] == "f8"]
         self.assertEqual(got[0]["values"], [1.5, -2.0])
 
@@ -276,10 +306,12 @@ class InspectWeights(unittest.TestCase):
             "second": tensor(StorageMarker("FloatStorage", "0", 4), 2, (2,), (1,)),
         }
         write_pt(path, obj, {"0": base.tobytes()})
-        first = [e for e in inspect_arrays.inspect_weights(path, tensor="first")
-                 if e["name"] == "first"][0]["values"]
-        second = [e for e in inspect_arrays.inspect_weights(path, tensor="second")
-                  if e["name"] == "second"][0]["values"]
+        first = [e for e in inspect_arrays.inspect_weights(path, tensor="first") if e["name"] == "first"][0][
+            "values"
+        ]
+        second = [e for e in inspect_arrays.inspect_weights(path, tensor="second") if e["name"] == "second"][
+            0
+        ]["values"]
         self.assertEqual(first, [1.0, 2.0])
         self.assertEqual(second, [3.0, 4.0])
 
@@ -304,8 +336,9 @@ class InspectWeights(unittest.TestCase):
         path = self.root / "sparse.npy"
         path.write_bytes(sparse_npy((10_000_000,), struct.pack("<2f", 1.0, 1.0)))
         entries = inspect_arrays.inspect_weights(path)
-        self.assertEqual(entries, [{"name": "sparse", "dtype": "float32",
-                                    "shape": [10_000_000], "bytes": 40_000_000}])
+        self.assertEqual(
+            entries, [{"name": "sparse", "dtype": "float32", "shape": [10_000_000], "bytes": 40_000_000}]
+        )
         window = inspect_arrays.inspect_weights(path, tensor="sparse", start=0, count=2)
         self.assertEqual(window[0]["values"], [1.0, 1.0])
         with self.assertRaises(ValueError):
@@ -324,8 +357,7 @@ class InspectWeights(unittest.TestCase):
 
     def test_torch_sparse_storage_bounded_window(self):
         path = self.root / "sparse.pt"
-        obj = {"w": tensor(StorageMarker("FloatStorage", "0", 10_000_000), 0,
-                           (10_000_000,), (1,))}
+        obj = {"w": tensor(StorageMarker("FloatStorage", "0", 10_000_000), 0, (10_000_000,), (1,))}
         write_pt(path, obj, {"0": struct.pack("<2f", 3.0, 3.0)})
         entries = inspect_arrays.inspect_weights(path)
         self.assertEqual(entries[0]["bytes"], 40_000_000)
@@ -362,8 +394,8 @@ class InspectWeights(unittest.TestCase):
     def test_build_is_refused_outside_a_safe_container(self):
         path = self.root / "build.pt"
         for pickled in (
-            b"\x80\x02}}b.",                        # BUILD on a plain dict
-            b"\x80\x02cos\nsystem\n}b.",             # BUILD on a global
+            b"\x80\x02}}b.",  # BUILD on a plain dict
+            b"\x80\x02cos\nsystem\n}b.",  # BUILD on a global
             b"\x80\x02ccollections\nOrderedDict\n)R]b.",  # state is not a dict
         ):
             with self.subTest(pickled):
@@ -385,9 +417,9 @@ class InspectWeights(unittest.TestCase):
             buf_ghost = io.BytesIO()
             TorchPickler(buf_ghost, protocol=2).dump({"ghost": _Ghost()})
             buf_both = io.BytesIO()
-            TorchPickler(buf_both, protocol=2).dump({
-                "ghost": _Ghost(),
-                "w": tensor(StorageMarker("FloatStorage", "0", 1), 0, (1,), (1,))})
+            TorchPickler(buf_both, protocol=2).dump(
+                {"ghost": _Ghost(), "w": tensor(StorageMarker("FloatStorage", "0", 1), 0, (1,), (1,))}
+            )
         finally:
             del sys.modules["no_such_module_xyz"]
         path = self.root / "ghost.pt"

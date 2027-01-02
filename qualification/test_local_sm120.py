@@ -19,26 +19,40 @@ class LocalInstall(unittest.TestCase):
             root = Path(folder).resolve()
             bins = root / "fixtures"
             bins.mkdir()
-            for name in ("brewery", "brewery-worker", "brewery-dispatch", "brewery-engine",
-                         "bf16-to-hgn", "encoder_activity.so", "queue"):
+            for name in (
+                "brewery",
+                "brewery-worker",
+                "brewery-dispatch",
+                "brewery-engine",
+                "bf16-to-hgn",
+                "encoder_activity.so",
+                "queue",
+            ):
                 path = bins / name
                 path.write_bytes(name.encode())
                 path.chmod(0o700)
             run = root / "fresh-install"
             converter = bins / "bf16-to-hgn"
             collector = bins / "encoder_activity.so"
-            with patch.multiple(local_sm120, CONVERTER_SHA=local_sm120.sha(converter),
-                                COLLECTOR_SHA=local_sm120.sha(collector),
-                                RESOURCE_QUEUE=str(bins / "queue")):
+            with patch.multiple(
+                local_sm120,
+                CONVERTER_SHA=local_sm120.sha(converter),
+                COLLECTOR_SHA=local_sm120.sha(collector),
+                RESOURCE_QUEUE=str(bins / "queue"),
+            ):
                 local_sm120.install(run, bins, converter, collector)
             config = json.loads((run / "worker.json").read_text())
-            self.assertEqual(config["pinned_publication"], {
-                "source": str(local_sm120.SOURCE), "receipt": str(local_sm120.PUBLICATION),
-                "repo_id": local_sm120.CHECKPOINT, "revision": local_sm120.REVISION,
-                "bundle_sha256": local_sm120.BUNDLE_SHA,
-            })
-            self.assertEqual(config["engine_env"]["BREWERY_EXPECTED_SOURCE_SHA256"],
-                             local_sm120.SOURCE_SHA)
+            self.assertEqual(
+                config["pinned_publication"],
+                {
+                    "source": str(local_sm120.SOURCE),
+                    "receipt": str(local_sm120.PUBLICATION),
+                    "repo_id": local_sm120.CHECKPOINT,
+                    "revision": local_sm120.REVISION,
+                    "bundle_sha256": local_sm120.BUNDLE_SHA,
+                },
+            )
+            self.assertEqual(config["engine_env"]["BREWERY_EXPECTED_SOURCE_SHA256"], local_sm120.SOURCE_SHA)
             # The worker runs a pinned copy of the gate, not the working tree.
             launcher = (run / "bin/admit-converter").read_text()
             self.assertIn(str(run / "bin/local_sm120.py"), launcher)
@@ -67,8 +81,10 @@ class Polling(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             run = Path(folder)
             (run / "exports").mkdir()
-            with patch.multiple(local_sm120, request=stub, submit=lambda *_: "job"), \
-                    patch.object(local_sm120.time, "sleep", lambda _: None):
+            with (
+                patch.multiple(local_sm120, request=stub, submit=lambda *_: "job"),
+                patch.object(local_sm120.time, "sleep", lambda _: None),
+            ):
                 return local_sm120.record_job("url", run, "v2-convert", "convert", [], {}, seconds=30)
 
     def test_truncated_and_single_undecodable_replies_keep_the_job(self):
@@ -97,9 +113,14 @@ class Evidence(unittest.TestCase):
             (work / "converted").mkdir(parents=True)
             (run / "artifacts").mkdir()
             (work / "stderr.log").write_text("log")
-            job = {"id": "one", "kind": "convert", "result": {
-                "backend_receipt": {"processes": [{"stderr_log": str(work / "stderr.log")}]},
-                "artifact": {"path": str(work / "converted")}}}
+            job = {
+                "id": "one",
+                "kind": "convert",
+                "result": {
+                    "backend_receipt": {"processes": [{"stderr_log": str(work / "stderr.log")}]},
+                    "artifact": {"path": str(work / "converted")},
+                },
+            }
             source = run / "source"
             source.mkdir()
             (source / "model.safetensors.index.json").write_text("{}")
@@ -111,10 +132,17 @@ class SubmissionRecovery(unittest.TestCase):
     def test_recovers_new_exact_job_but_never_guesses(self):
         spec = {"kind": "convert", "host": "local-sm120", "options": {"profile": "v2"}}
         intent = {"body": spec, "before": ["old"]}
-        self.assertEqual(reconcile(intent, [
-            {"id": "old", **spec}, {"id": "new", **spec},
-            {"id": "other", **spec, "options": {"profile": "ht43"}},
-        ]), "new")
+        self.assertEqual(
+            reconcile(
+                intent,
+                [
+                    {"id": "old", **spec},
+                    {"id": "new", **spec},
+                    {"id": "other", **spec, "options": {"profile": "ht43"}},
+                ],
+            ),
+            "new",
+        )
         for records in ([], [{"id": "one", **spec}, {"id": "two", **spec}]):
             with self.assertRaisesRegex(ValueError, "not resubmitted"):
                 reconcile(intent, records)
@@ -162,16 +190,29 @@ print(json.dumps(out))
 """)
             converter.chmod(0o700)
             admission = run / "fake-admission"
-            admission.write_text(
-                '#!/bin/sh\nset -eu\n( set -C; echo "$$" > "$1" )\nshift\nexec "$@"\n')
+            admission.write_text('#!/bin/sh\nset -eu\n( set -C; echo "$$" > "$1" )\nshift\nexec "$@"\n')
             admission.chmod(0o700)
             cfg = run / "worker.json"
-            save(cfg, {"root": str(run / "worker"), "source_roots": [str(source)],
-                       "engine": str(run / "bin/brewery-engine"),
-                       "engine_env": {"BREWERY_CONVERTER": str(converter),
-                                      "BREWERY_CONVERTER_ADMISSION": str(admission)}})
-            save(run / "dispatch.json", {"hosts": {HOST: {"local": True,
-                "worker": str(run / "bin/brewery-worker"), "config": str(cfg)}}})
+            save(
+                cfg,
+                {
+                    "root": str(run / "worker"),
+                    "source_roots": [str(source)],
+                    "engine": str(run / "bin/brewery-engine"),
+                    "engine_env": {
+                        "BREWERY_CONVERTER": str(converter),
+                        "BREWERY_CONVERTER_ADMISSION": str(admission),
+                    },
+                },
+            )
+            save(
+                run / "dispatch.json",
+                {
+                    "hosts": {
+                        HOST: {"local": True, "worker": str(run / "bin/brewery-worker"), "config": str(cfg)}
+                    }
+                },
+            )
             with controller(run, 0) as url:
                 stage(url, run, source, "preflight", seconds=30)
                 before, _ = request(url, "state")
@@ -188,16 +229,21 @@ print(json.dumps(out))
                 verify = json.loads((run / "exports" / f"{after['jobs'][5]['id']}.json").read_text())
                 self.assertEqual(verify["result"]["file_verification"]["status"], "passed")
                 root = run / "worker/jobs" / converted["id"] / "work/converter-evidence"
-                self.assertEqual(int((root / "admitted-pid").read_text()),
-                                 converted["result"]["backend_receipt"]["processes"][0]["pid"])
+                self.assertEqual(
+                    int((root / "admitted-pid").read_text()),
+                    converted["result"]["backend_receipt"]["processes"][0]["pid"],
+                )
                 # One HTTP submission; client never creates the four child jobs
                 # or registers the generated bundle for the verification stage.
                 source_id = json.loads((run / "source.json").read_bytes())["id"]
-                flow, _ = request(url, "conversions", {"input_ids": [source_id],
-                                                       "host": HOST, "options": {"profile": "ht43"}})
+                flow, _ = request(
+                    url,
+                    "conversions",
+                    {"input_ids": [source_id], "host": HOST, "options": {"profile": "ht43"}},
+                )
                 deadline = time.monotonic() + 40
                 while flow["state"] == "running" and time.monotonic() < deadline:
-                    time.sleep(.2)
+                    time.sleep(0.2)
                     flow, _ = request(url, f"conversions/{flow['id']}")
                 self.assertEqual(flow["state"], "succeeded", flow)
                 self.assertEqual(set(flow["job_ids"]), {"inspect", "plan", "convert", "verify"})

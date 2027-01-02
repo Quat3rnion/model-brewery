@@ -53,48 +53,92 @@ def accept(args, run):
     worker, state = run / "worker", run / "state"
     worker.mkdir(mode=0o700)
     queue = [
-        str(args.queue), "run", "--resource", "gpu", "--exclusive", "--flock", "gpu",
-        "--dir", str(args.queue_dir),
-        "--holder", "brewery-x3-acceptance", "--purpose", "X3 Qwen Fisher acceptance",
-        "--wait", "120", "--max-hold", "120", "--",
+        str(args.queue),
+        "run",
+        "--resource",
+        "gpu",
+        "--exclusive",
+        "--flock",
+        "gpu",
+        "--dir",
+        str(args.queue_dir),
+        "--holder",
+        "brewery-x3-acceptance",
+        "--purpose",
+        "X3 Qwen Fisher acceptance",
+        "--wait",
+        "120",
+        "--max-hold",
+        "120",
+        "--",
     ]
     admission = run / "admission"
     # The worker reads the engine result on stdout. Send the queue's own logs
     # to stderr. The admitted engine writes a private result in the job directory.
     admission.write_text(
-        "#!/bin/sh\nset -eu\n[ \"$#\" -eq 3 ] && [ \"$1\" = --wait ] && [ \"$2\" = -- ]\n"
+        '#!/bin/sh\nset -eu\n[ "$#" -eq 3 ] && [ "$1" = --wait ] && [ "$2" = -- ]\n'
         "shift 2\ntrap 'rm -f .admitted-output' EXIT\n"
-        f"{shlex.join(queue)} /bin/sh -c 'exec \"$@\" > .admitted-output' sh \"$@\" >&2\n"
+        f'{shlex.join(queue)} /bin/sh -c \'exec "$@" > .admitted-output\' sh "$@" >&2\n'
         "cat .admitted-output\n"
     )
     admission.chmod(0o700)
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(run), "TMPDIR": str(ARB / "tmp"),
-           "BREWERY_LISTEN": "127.0.0.1:0", "BREWERY_DATA": str(state),
-           "BREWERY_WEB_DIST": str(dist), "BREWERY_DISPATCH": str(args.bins / "brewery-dispatch"),
-           "BREWERY_DISPATCH_CONFIG": str(run / "dispatch.json"), "BREWERY_POLL_MS": "100"}
-    save(run / "worker.json", {
-        "root": str(worker), "source_roots": [str(MODEL.parent)],
-        "engine": str(args.bins / "brewery-engine"), "admission": str(admission), "disk_reserve_bytes": 0,
-        "engine_env": {
-            "BREWERY_LANTERNFISH_SENSITIVITY_PIN": str(args.pin),
-            "BREWERY_LANTERNFISH_SENSITIVITY_MANIFEST_SHA256": MANIFESTS["lanternfish-x3-fa0e8c5"],
-            "BREWERY_ALLOW_GPU_LOAD": "1", "BREWERY_CPU_THREADS": "4",
-            "CUDA_VISIBLE_DEVICES": args.cuda_device,
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(run),
+        "TMPDIR": str(ARB / "tmp"),
+        "BREWERY_LISTEN": "127.0.0.1:0",
+        "BREWERY_DATA": str(state),
+        "BREWERY_WEB_DIST": str(dist),
+        "BREWERY_DISPATCH": str(args.bins / "brewery-dispatch"),
+        "BREWERY_DISPATCH_CONFIG": str(run / "dispatch.json"),
+        "BREWERY_POLL_MS": "100",
+    }
+    save(
+        run / "worker.json",
+        {
+            "root": str(worker),
+            "source_roots": [str(MODEL.parent)],
+            "engine": str(args.bins / "brewery-engine"),
+            "admission": str(admission),
+            "disk_reserve_bytes": 0,
+            "engine_env": {
+                "BREWERY_LANTERNFISH_SENSITIVITY_PIN": str(args.pin),
+                "BREWERY_LANTERNFISH_SENSITIVITY_MANIFEST_SHA256": MANIFESTS["lanternfish-x3-fa0e8c5"],
+                "BREWERY_ALLOW_GPU_LOAD": "1",
+                "BREWERY_CPU_THREADS": "4",
+                "CUDA_VISIBLE_DEVICES": args.cuda_device,
+            },
         },
-    })
+    )
     (run / "worker.json").chmod(0o600)
-    save(run / "dispatch.json", {"hosts": {"local": {
-        "local": True, "worker": str(args.bins / "brewery-worker"),
-        "config": str(run / "worker.json"), "capabilities": {"sensitivity": True},
-    }}})
+    save(
+        run / "dispatch.json",
+        {
+            "hosts": {
+                "local": {
+                    "local": True,
+                    "worker": str(args.bins / "brewery-worker"),
+                    "config": str(run / "worker.json"),
+                    "capabilities": {"sensitivity": True},
+                }
+            }
+        },
+    )
     log = args.evidence / "controller.log"
     with log.open("wb") as stream:
         controller = subprocess.Popen([args.bins / "brewery"], env=env, stdout=stream, stderr=stream)
     try:
+
         def listen():
             require(controller.poll() is None, f"Controller stopped: {log}")
-            return next((line.rsplit(" ", 1)[1] for line in log.read_text().splitlines()
-                         if line.startswith("brewery listening on http://127.0.0.1:")), None)
+            return next(
+                (
+                    line.rsplit(" ", 1)[1]
+                    for line in log.read_text().splitlines()
+                    if line.startswith("brewery listening on http://127.0.0.1:")
+                ),
+                None,
+            )
 
         origin = wait(listen, timeout=10)
 
@@ -107,18 +151,30 @@ def accept(args, run):
                 return json.load(response)
 
         model = http("/api/models", {"host": "local", "kind": "gguf", "path": str(MODEL)})
-        options = {"model_sha256": MODEL_SHA, "corpus_sha256": CORPUS_SHA,
-                   "tensors": [TENSOR], "observations": 1}
+        options = {
+            "model_sha256": MODEL_SHA,
+            "corpus_sha256": CORPUS_SHA,
+            "tensors": [TENSOR],
+            "observations": 1,
+        }
         receipts = {}
         for backend in ("cpu", "cuda"):
             request = {"input_ids": [model["id"]], "options": {**options, "backend": backend}}
             if backend == "cpu":
                 job_id = http("/api/jobs", {"kind": "sensitivity", **request})["id"]
             else:
-                call = http("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                    "name": "tensor_sensitivity",
-                    "arguments": {"idempotency_key": "x3-cuda-acceptance", **request},
-                }})
+                call = http(
+                    "/mcp",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "tensor_sensitivity",
+                            "arguments": {"idempotency_key": "x3-cuda-acceptance", **request},
+                        },
+                    },
+                )
                 require(call.get("result", {}).get("isError") is False, call)
                 job_id = call["result"]["structuredContent"]["id"]
 
@@ -146,21 +202,47 @@ def compare(args, run, receipts):
     line = CORPUS.read_text().splitlines()[0]
 
     def call(backend, command, queued=False):
-        extra = {"CUDA_VISIBLE_DEVICES": args.cuda_device if backend == "cuda" else "",
-                 "HIP_VISIBLE_DEVICES": "", "ROCR_VISIBLE_DEVICES": "", "NVIDIA_TF32_OVERRIDE": "0",
-                 "GGML_CUDA_CUBLAS_COMPUTE_TYPE": "f32", "OMP_NUM_THREADS": "4", "LANTERNFISH_THREADS": "4"}
+        extra = {
+            "CUDA_VISIBLE_DEVICES": args.cuda_device if backend == "cuda" else "",
+            "HIP_VISIBLE_DEVICES": "",
+            "ROCR_VISIBLE_DEVICES": "",
+            "NVIDIA_TF32_OVERRIDE": "0",
+            "GGML_CUDA_CUBLAS_COMPUTE_TYPE": "f32",
+            "OMP_NUM_THREADS": "4",
+            "LANTERNFISH_THREADS": "4",
+        }
         env = {**os.environ, **extra, "LD_LIBRARY_PATH": str(args.pin / "lib" / backend)}
-        launch = ([str(args.queue), "run", "--resource", "gpu", "--exclusive", "--flock", "gpu",
-                   "--dir", str(args.queue_dir), "--holder", "brewery-x3-vector-parity", "--wait", "120",
-                   "--max-hold", "120", "--"] if queued else [])
-        return subprocess.check_output([*launch, str(args.pin / "lanternfish"), *command],
-                                       env=env, cwd=run, timeout=250)
+        launch = (
+            [
+                str(args.queue),
+                "run",
+                "--resource",
+                "gpu",
+                "--exclusive",
+                "--flock",
+                "gpu",
+                "--dir",
+                str(args.queue_dir),
+                "--holder",
+                "brewery-x3-vector-parity",
+                "--wait",
+                "120",
+                "--max-hold",
+                "120",
+                "--",
+            ]
+            if queued
+            else []
+        )
+        return subprocess.check_output(
+            [*launch, str(args.pin / "lanternfish"), *command], env=env, cwd=run, timeout=250
+        )
 
     def tokens(text):
         return json.loads(call("cpu", ["tokenize", "--model", str(MODEL), "--text", text]))["tokens"]
 
     prefix, full = tokens(line.split(" ", 1)[0]), tokens(line)
-    require(full[:len(prefix)] == prefix, "Prefix mismatch")
+    require(full[: len(prefix)] == prefix, "Prefix mismatch")
     obs = {"tokens": prefix, "target_id": full[len(prefix)]}
     encoded = json.dumps([obs], separators=(",", ":")).encode()
     spec = run / "spec.json"
@@ -168,25 +250,45 @@ def compare(args, run, receipts):
     metadata, vectors = {}, {}
     for backend, device in (("cpu", "CPU"), ("cuda", "CUDA0")):
         out = run / backend
-        call(backend, ["grad-select", "--model", str(MODEL), "--spec", str(spec),
-                       "--out", str(out), "--backend", backend], queued=backend == "cuda")
+        call(
+            backend,
+            [
+                "grad-select",
+                "--model",
+                str(MODEL),
+                "--spec",
+                str(spec),
+                "--out",
+                str(out),
+                "--backend",
+                backend,
+            ],
+            queued=backend == "cuda",
+        )
         row = json.loads((out / "gradient.json").read_text())
         require(row["placement"] == {"device": device, "strict": True}, "Backend fallback")
         require(row["sha256"] == sha(out / "gradient.f32"), "Gradient SHA-256 mismatch")
-        vector = [x for x, in struct.iter_unpack("<f", (out / "gradient.f32").read_bytes())]
-        fisher = sum(x*x for x in vector) / len(vector)
+        vector = [x for (x,) in struct.iter_unpack("<f", (out / "gradient.f32").read_bytes())]
+        fisher = sum(x * x for x in vector) / len(vector)
         receipt = receipts[backend]
         require(receipt["observations_sha256"] == hashlib.sha256(encoded).hexdigest(), "Observation mismatch")
-        require(abs(fisher - receipt["tensors"][0]["fisher"]) <= max(fisher, 1e-40) * 1e-12, "Fisher mismatch")
+        require(
+            abs(fisher - receipt["tensors"][0]["fisher"]) <= max(fisher, 1e-40) * 1e-12, "Fisher mismatch"
+        )
         vectors[backend] = vector
         metadata[backend] = row
     cpu, cuda = vectors["cpu"], vectors["cuda"]
     denominator = max(map(abs, cpu))
     require(denominator > 0, "Parity requires a nonzero CPU gradient")
-    rel_linf = max(abs(x-y) for x, y in zip(cpu, cuda, strict=True)) / denominator
+    rel_linf = max(abs(x - y) for x, y in zip(cpu, cuda, strict=True)) / denominator
     require(rel_linf <= 1e-3, f"Relative L-infinity failed: {rel_linf}")
-    return {"relative_linf": rel_linf, "limit": 1e-3, "gradient_count": len(cpu),
-            "gradient_metadata": metadata, "artifacts": receipts}
+    return {
+        "relative_linf": rel_linf,
+        "limit": 1e-3,
+        "gradient_count": len(cpu),
+        "gradient_metadata": metadata,
+        "artifacts": receipts,
+    }
 
 
 def main():
@@ -205,7 +307,9 @@ def main():
     report["binary_sha256"] = {b.name: sha(b) for b in args.bins.iterdir()}
     report["qualification"] = "not release-qualified"
     save(args.evidence / "report.json", report)
-    print(f"CPU/CUDA relative L-infinity: {report['relative_linf']:.6g} (limit {report['limit']}); not release-qualified")
+    print(
+        f"CPU/CUDA relative L-infinity: {report['relative_linf']:.6g} (limit {report['limit']}); not release-qualified"
+    )
 
 
 if __name__ == "__main__":

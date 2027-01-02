@@ -3,7 +3,6 @@
 import argparse
 from contextlib import closing, contextmanager
 import fcntl
-import hashlib
 import http.client
 import json
 import os
@@ -83,8 +82,9 @@ def lock(path):
 
 
 def systemctl(*args):
-    return subprocess.run(["systemctl", "--user", *args], timeout=90, check=True,
-                          text=True, stdout=subprocess.PIPE).stdout.strip()
+    return subprocess.run(
+        ["systemctl", "--user", *args], timeout=90, check=True, text=True, stdout=subprocess.PIPE
+    ).stdout.strip()
 
 
 def live_process(unit):
@@ -95,8 +95,7 @@ def live_process(unit):
 
 def request(port, path, payload=None):
     with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=10)) as conn:
-        headers = {"Accept": "application/json, text/event-stream",
-                   "Content-Type": "application/json"}
+        headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
         conn.request("GET" if payload is None else "POST", path, payload, headers)
         with conn.getresponse() as response:
             require(response.status == 200, f"{path} returned HTTP {response.status}.")
@@ -113,8 +112,14 @@ def ready(port, id_, timeout, *, exe=None, unit=None):
             if status["id"] == id_ and status["state"] == wanted and status["busy"] is False:
                 if exe is None or (live_process(unit) / "exe").readlink() == exe:
                     return
-        except (OSError, ValueError, KeyError, RuntimeError, http.client.HTTPException,
-                subprocess.SubprocessError) as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            RuntimeError,
+            http.client.HTTPException,
+            subprocess.SubprocessError,
+        ) as exc:
             error = exc
         time.sleep(0.2)
     raise RuntimeError(f"Timed out waiting for {wanted}.") from error
@@ -139,19 +144,29 @@ def snapshot(port, directory, label):
         state["jobs"] = history(port, "/api/jobs", "jobs")
     save(directory / f"state.{label}.json", state)
     save(directory / f"settings.{label}.json", request(port, "/api/settings"))
-    save(directory / f"conversions.{label}.json",
-         history(port, "/api/conversions/history", "conversions") if paged
-         else request(port, "/api/conversions"))
+    save(
+        directory / f"conversions.{label}.json",
+        history(port, "/api/conversions/history", "conversions")
+        if paged
+        else request(port, "/api/conversions"),
+    )
     tools = request(port, "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
     names = {tool["name"] for tool in tools["result"]["tools"]}
-    require({"get_state", "get_release_activation", "create_job", "create_conversion"} <= names,
-            "The required MCP tools are missing.")
+    require(
+        {"get_state", "get_release_activation", "create_job", "create_conversion"} <= names,
+        "The required MCP tools are missing.",
+    )
     save(directory / f"mcp.{label}.json", sorted(names))
-    state = request(port, "/mcp",
-                    b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":'
-                    b'{"name":"get_state","arguments":{"capabilities_only":true}}}')["result"]
-    require(not state["isError"] and isinstance(state["structuredContent"]["capabilities"], dict),
-            "MCP get_state did not return capabilities.")
+    state = request(
+        port,
+        "/mcp",
+        b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":'
+        b'{"name":"get_state","arguments":{"capabilities_only":true}}}',
+    )["result"]
+    require(
+        not state["isError"] and isinstance(state["structuredContent"]["capabilities"], dict),
+        "MCP get_state did not return capabilities.",
+    )
     save(directory / f"mcp-state.{label}.json", state["structuredContent"])
 
 
@@ -166,48 +181,67 @@ def kept(old, new):
 
 def verify(directory, label):
     def before_after(name):
-        return [json.loads((directory / f"{name}.{tag}.json").read_text())
-                for tag in ("before", label)]
+        return [json.loads((directory / f"{name}.{tag}.json").read_text()) for tag in ("before", label)]
 
     old, new = before_after("state")
-    for kind, fields in (("jobs", ("state", "kind")), ("models", ("kind", "host", "path", "sha256")),
-                         ("prompts", ("name", "text"))):
+    for kind, fields in (
+        ("jobs", ("state", "kind")),
+        ("models", ("kind", "host", "path", "sha256")),
+        ("prompts", ("name", "text")),
+    ):
+
         def records(state):
             return {row["id"]: tuple(row.get(field) for field in fields) for row in state[kind]}
 
         require(records(old) == records(new), f"State check did not preserve {kind}.")
-    require(isinstance(new["event_cursor"], int) and new["event_cursor"] >= old["event_cursor"],
-            "The event cursor moved backwards.")
-    require(isinstance(new["capabilities"], dict) and isinstance(new["hosts"], list),
-            "The state response has no host capabilities.")
+    require(
+        isinstance(new["event_cursor"], int) and new["event_cursor"] >= old["event_cursor"],
+        "The event cursor moved backwards.",
+    )
+    require(
+        isinstance(new["capabilities"], dict) and isinstance(new["hosts"], list),
+        "The state response has no host capabilities.",
+    )
     old, new = before_after("settings")
-    fields = ("revision", "benchmark_targets", "enabled_suites", "baseline_endpoints",
-              "evaluation_enabled", "saved_profile")
+    fields = (
+        "revision",
+        "benchmark_targets",
+        "enabled_suites",
+        "baseline_endpoints",
+        "evaluation_enabled",
+        "saved_profile",
+    )
     new_hosts = {row["id"]: row for row in new["hosts"]}
     require(kept(old["trace"], new["trace"]), "Trace settings changed.")
     for row in old["hosts"]:
         host = row["id"]
-        require(host in new_hosts and all(row.get(k) == new_hosts[host].get(k) for k in fields),
-                f"Worker settings changed: {host}.")
+        require(
+            host in new_hosts and all(row.get(k) == new_hosts[host].get(k) for k in fields),
+            f"Worker settings changed: {host}.",
+        )
     old, new = before_after("conversions")
     new_rows = {row["id"]: row for row in new}
-    require(len(old) == len(new)
-            and all(row["id"] in new_rows and kept(row, new_rows[row["id"]]) for row in old),
-            "Conversion records changed.")
+    require(
+        len(old) == len(new) and all(row["id"] in new_rows and kept(row, new_rows[row["id"]]) for row in old),
+        "Conversion records changed.",
+    )
     old, new = before_after("mcp")
     require(set(old) <= set(new), "The MCP list lost existing tools.")
 
 
 def settings_kept(before, after):
     """Every saved worker setting of the old database is still there."""
+
     def saved(path):
         if not path.is_file():
             return {}
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='infra_host_policy'").fetchone():
                 return {}
-            return {worker: json.loads(body).get("lanes", {})
-                    for worker, body in db.execute("SELECT worker, body FROM infra_host_policy")}
+            return {
+                worker: json.loads(body).get("lanes", {})
+                for worker, body in db.execute("SELECT worker, body FROM infra_host_policy")
+            }
 
     new = saved(after)
     for worker, lanes in saved(before).items():
@@ -257,8 +291,7 @@ def config_home():
 def drop_ins(unit):
     """The drop-ins of this unit that belong to this user."""
     own = config_home() / "systemd/user" / f"{unit}.d"
-    return [path for text in show(unit, "DropInPaths").split()
-            if (path := Path(text)).parent == own]
+    return [path for text in show(unit, "DropInPaths").split() if (path := Path(text)).parent == own]
 
 
 def read_env(path):
@@ -278,8 +311,9 @@ def unit_environment(unit):
 
 
 def process_environment(proc):
-    return dict(os.fsdecode(row).partition("=")[::2]
-                for row in (proc / "environ").read_bytes().split(b"\0") if row)
+    return dict(
+        os.fsdecode(row).partition("=")[::2] for row in (proc / "environ").read_bytes().split(b"\0") if row
+    )
 
 
 def pairs(values, option):
@@ -295,7 +329,8 @@ def drop_in_text(sections, service):
     sections = {name: list(lines) for name, lines in sections.items()}
     sections["[Service]"] = service + sections.get("[Service]", [])
     return "# Written by release_activation.py. Do not edit.\n" + "".join(
-        f"{name}\n" + "".join(f"{line}\n" for line in lines) for name, lines in sections.items())
+        f"{name}\n" + "".join(f"{line}\n" for line in lines) for name, lines in sections.items()
+    )
 
 
 def supersede(unit, replaced, places):
@@ -303,7 +338,8 @@ def supersede(unit, replaced, places):
     moved, sections, names, problems = [], {}, [], []
     for path in drop_ins(unit):
         moves, found, kept_lines, issues = release_plan.superseded(
-            path.read_text(), replaced, read_env, places.problem)
+            path.read_text(), replaced, read_env, places.problem
+        )
         if not moves and path.name != DROP_IN:
             continue
         moved.append(path)
@@ -326,8 +362,13 @@ class Plan:
         self.directory = self.release / "activation" / directory_name
         self.binary = self.release / "bin/brewery"
         home = Path.home()
-        stable = [data, config_home() / "model-brewery", home / ".local/state/model-brewery-lan",
-                  home / ".local/lib/model-brewery", home / ".local/share/model-brewery"]
+        stable = [
+            data,
+            config_home() / "model-brewery",
+            home / ".local/state/model-brewery-lan",
+            home / ".local/lib/model-brewery",
+            home / ".local/share/model-brewery",
+        ]
         if runtime := os.environ.get("XDG_RUNTIME_DIR"):
             stable.append(runtime)
         for path in args.external:
@@ -337,14 +378,15 @@ class Plan:
         rebinds = []
         for item in args.rebind:
             old, separator, new = item.partition("=")
-            require(separator and old.startswith("/") and new.startswith("/"),
-                    "--rebind takes /OLD=/NEW.")
+            require(separator and old.startswith("/") and new.startswith("/"), "--rebind takes /OLD=/NEW.")
             rebinds.append((old, new))
         self.proc = live_process(self.unit)
         running = process_environment(self.proc)
-        require(running.get("BREWERY_DATA") == str(data)
-                and running.get("BREWERY_LISTEN") == f"127.0.0.1:{args.port}",
-                "Unit, port, and data must match the running controller.")
+        require(
+            running.get("BREWERY_DATA") == str(data)
+            and running.get("BREWERY_LISTEN") == f"127.0.0.1:{args.port}",
+            "Unit, port, and data must match the running controller.",
+        )
         self.enabled = running.get("BREWERY_RELEASE_ACTIVATION") == "1"
         self.previous = (self.proc / "exe").readlink()
         self.current = unit_environment(self.unit)
@@ -361,29 +403,37 @@ class Plan:
         if config is None and release_plan.CONFIG not in drops:
             config = self.current.get(release_plan.CONFIG)
         if config:
-            self.bound[release_plan.CONFIG], self.files = planner.dispatch_config(
-                config, str(self.directory))
+            self.bound[release_plan.CONFIG], self.files = planner.dispatch_config(config, str(self.directory))
         final.update(self.bound)
 
         # ExecStart keeps its form: with the workflow lock, or plain.
         argv = exec_argv(self.unit)
         flock = argv[:3] == ["/usr/bin/flock", "--exclusive", "--no-fork"] and len(argv) == 5
-        require((flock or len(argv) == 1) and os.path.realpath(argv[-1]) == str(self.previous),
-                "ExecStart must run the live controller: alone, or after "
-                "/usr/bin/flock --exclusive --no-fork <lock>.")
+        require(
+            (flock or len(argv) == 1) and os.path.realpath(argv[-1]) == str(self.previous),
+            "ExecStart must run the live controller: alone, or after "
+            "/usr/bin/flock --exclusive --no-fork <lock>.",
+        )
         self.command = argv[:-1] + [str(self.binary)]
-        require(all(re.fullmatch(r"-{0,2}[A-Za-z0-9_./-]+", part) for part in self.command),
-                "Use systemd paths without spaces or special characters.")
+        require(
+            all(re.fullmatch(r"-{0,2}[A-Za-z0-9_./-]+", part) for part in self.command),
+            "Use systemd paths without spaces or special characters.",
+        )
 
         replaced = set(release_plan.BINDINGS) | set(release_plan.DIGESTS) | set(self.bound) | drops
         self.moved, sections, names, problems = supersede(self.unit, replaced, self.places)
-        service = ["ExecStart=", "ExecStart=" + " ".join(self.command),
-                   f"WorkingDirectory={self.release}",
-                   f"EnvironmentFile={self.directory}/release.env",
-                   "Environment=BREWERY_RELEASE_ACTIVATION=1"]
-        service += [f"Environment={release_plan.quote(name, self.current[name])}"
-                    for name in names if name in self.current
-                    and name != "BREWERY_RELEASE_ACTIVATION"]
+        service = [
+            "ExecStart=",
+            "ExecStart=" + " ".join(self.command),
+            f"WorkingDirectory={self.release}",
+            f"EnvironmentFile={self.directory}/release.env",
+            "Environment=BREWERY_RELEASE_ACTIVATION=1",
+        ]
+        service += [
+            f"Environment={release_plan.quote(name, self.current[name])}"
+            for name in names
+            if name in self.current and name != "BREWERY_RELEASE_ACTIVATION"
+        ]
         if drops:
             service.append("UnsetEnvironment=" + " ".join(sorted(drops)))
         self.drop = drop_in_text(sections, service)
@@ -394,8 +444,10 @@ class Plan:
 
     def bridge_plan(self):
         argv = exec_argv(self.args.bridge_unit)
-        require("serve" in argv and "--socket" in argv,
-                f"{self.args.bridge_unit} does not run the supervisor bridge.")
+        require(
+            "serve" in argv and "--socket" in argv,
+            f"{self.args.bridge_unit} does not run the supervisor bridge.",
+        )
         base, index = [], 0
         while index < len(argv):
             if argv[index] in ("--exe", "--data-dir"):
@@ -404,8 +456,7 @@ class Plan:
             base.append(argv[index])
             index += 1
         # The new release and one rollback. Nothing older stays trusted.
-        serve = base + ["--data-dir", str(self.data),
-                        "--exe", str(self.binary), "--exe", str(self.previous)]
+        serve = base + ["--data-dir", str(self.data), "--exe", str(self.binary), "--exe", str(self.previous)]
         moved, sections, names, problems = supersede(self.args.bridge_unit, set(), self.places)
         self.refusals += problems
         environment = unit_environment(self.args.bridge_unit)
@@ -414,9 +465,14 @@ class Plan:
         return {"argv": serve, "moved": moved, "drop": drop_in_text(sections, service)}
 
     def table(self):
-        lines = [f"Release {self.revision}", f"  source    {self.source}",
-                 f"  installed {self.release}", f"  previous  {self.previous}",
-                 "", "Binding table (variable: now -> after):"]
+        lines = [
+            f"Release {self.revision}",
+            f"  source    {self.source}",
+            f"  installed {self.release}",
+            f"  previous  {self.previous}",
+            "",
+            "Binding table (variable: now -> after):",
+        ]
         for name in sorted(set(self.current) | set(self.final) | self.drops):
             if not name.startswith("BREWERY_"):
                 continue
@@ -431,18 +487,21 @@ class Plan:
             for host, entry in config.get("hosts", {}).items():
                 if entry.get("local") is True:
                     lines.append(f"  {host}: worker={entry.get('worker')} config={entry.get('config')}")
-        lines.append(f"Moves {len(self.moved)} drop-ins of {self.unit} to the backup: "
-                     + " ".join(path.name for path in self.moved))
+        lines.append(
+            f"Moves {len(self.moved)} drop-ins of {self.unit} to the backup: "
+            + " ".join(path.name for path in self.moved)
+        )
         if self.bridge:
             lines.append("Bridge: " + " ".join(self.bridge["argv"]))
-            lines.append("Moves bridge drop-ins: "
-                         + " ".join(path.name for path in self.bridge["moved"]))
+            lines.append("Moves bridge drop-ins: " + " ".join(path.name for path in self.bridge["moved"]))
         if not self.enabled:
             lines.append("NOTE: the running controller has no BREWERY_RELEASE_ACTIVATION=1.")
         if self.refusals:
             lines += ["", "Refused:"] + [f"  {line}" for line in dict.fromkeys(self.refusals)]
-            lines.append("For each path: put the file in the release, or pass --rebind OLD=NEW, "
-                         "--set NAME=PATH, --drop NAME or --external DIRECTORY (see OPERATOR.md).")
+            lines.append(
+                "For each path: put the file in the release, or pass --rebind OLD=NEW, "
+                "--set NAME=PATH, --drop NAME or --external DIRECTORY (see OPERATOR.md)."
+            )
         return "\n".join(lines)
 
 
@@ -450,7 +509,7 @@ def status_of_bridge(plan):
     """Ask the supervisor, with the bridge's own arguments, which controller it trusts."""
     argv = list(plan.bridge["argv"])
     index = argv.index("--socket")
-    del argv[index:index + 2]
+    del argv[index : index + 2]
     argv[argv.index("serve")] = "status"
     env = {**os.environ, **unit_environment(plan.args.bridge_unit)}
     result = subprocess.run(argv, capture_output=True, text=True, timeout=15, env=env)
@@ -458,14 +517,17 @@ def status_of_bridge(plan):
 
 
 def front_status(args):
-    context = ssl.create_default_context(cafile=args.front_ca) if args.front_url.startswith(
-        "https:") else None
+    context = (
+        ssl.create_default_context(cafile=args.front_ca) if args.front_url.startswith("https:") else None
+    )
     handlers = [urllib.request.ProxyHandler({})]
     if context:
         handlers.append(urllib.request.HTTPSHandler(context=context))
     with urllib.request.build_opener(*handlers).open(args.front_url, timeout=10) as response:
-        require(response.status == 200 and "event_cursor" in json.load(response),
-                "The front does not return the controller state.")
+        require(
+            response.status == 200 and "event_cursor" in json.load(response),
+            "The front does not return the controller state.",
+        )
 
 
 def check_front(plan, timeout):
@@ -476,12 +538,19 @@ def check_front(plan, timeout):
     error = None
     while time.monotonic() < limit:
         try:
-            require(status_of_bridge(plan) == f"127.0.0.1:{plan.args.port}",
-                    "The bridge does not trust the running controller.")
+            require(
+                status_of_bridge(plan) == f"127.0.0.1:{plan.args.port}",
+                "The bridge does not trust the running controller.",
+            )
             front_status(plan.args)
             return
-        except (OSError, ValueError, RuntimeError, http.client.HTTPException,
-                subprocess.SubprocessError) as exc:
+        except (
+            OSError,
+            ValueError,
+            RuntimeError,
+            http.client.HTTPException,
+            subprocess.SubprocessError,
+        ) as exc:
             error = exc
         time.sleep(0.2)
     raise RuntimeError(f"LAN front check failed: {error}")
@@ -543,15 +612,19 @@ def activate(args, data, source, receipt):
     unit, port, binary, previous = plan.unit, args.port, plan.binary, plan.previous
     proc, directory = plan.proc, plan.directory
     phase = request(port, STATUS)["state"]
-    require(phase in ("idle", "succeeded", "rolled_back", "aborted", "ready", "draining"),
-            f"Cannot register an activation in state {phase}.")
+    require(
+        phase in ("idle", "succeeded", "rolled_back", "aborted", "ready", "draining"),
+        f"Cannot register an activation in state {phase}.",
+    )
     require(binary != previous, "This release is already active.")
     release_plan.install(source, plan.release, plan.checks, verified_source=True)
     directory.mkdir(mode=0o700, parents=True)
     for path, config in plan.files.items():
         save(Path(path), config)
-    atomic_write(directory / "release.env", lambda f: f.write(
-        "".join(f"{name}={value}\n" for name, value in plan.bound.items()).encode()))
+    atomic_write(
+        directory / "release.env",
+        lambda f: f.write("".join(f"{name}={value}\n" for name, value in plan.bound.items()).encode()),
+    )
     atomic_write(directory / "standby.next.conf", lambda f: f.write(plan.drop.encode()))
     atomic_write(directory / "bindings.txt", lambda f: f.write(plan.table().encode()))
 
@@ -570,11 +643,20 @@ def activate(args, data, source, receipt):
     try:
         # Verify without giving the candidate access to the live data or port.
         with tempfile.TemporaryDirectory(dir=directory) as isolated:
-            probe = subprocess.run([binary, "--release-activation-protocol"], timeout=15,
-                                   check=True, capture_output=True, text=True,
-                                   env={"PATH": "/usr/bin:/bin", "HOME": isolated,
-                                        "BREWERY_DATA": isolated, "BREWERY_LISTEN": "127.0.0.1:0",
-                                        "TOKIO_WORKER_THREADS": "2"})
+            probe = subprocess.run(
+                [binary, "--release-activation-protocol"],
+                timeout=15,
+                check=True,
+                capture_output=True,
+                text=True,
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": isolated,
+                    "BREWERY_DATA": isolated,
+                    "BREWERY_LISTEN": "127.0.0.1:0",
+                    "TOKIO_WORKER_THREADS": "2",
+                },
+            )
         require(probe.stdout.strip() == PROTOCOL, "Candidate does not support queued activation.")
         # A front that is broken now must not cause a rollback after the drain.
         if plan.bridge:
@@ -587,14 +669,18 @@ def activate(args, data, source, receipt):
         ready(port, id_, args.drain_timeout)
         record("activating", "The controller is idle. Saving state and switching releases.")
         snapshot(port, directory, "before")
-        require(live_process(unit) == proc and (proc / "exe").readlink() == previous,
-                "The controller process changed during the drain.")
+        require(
+            live_process(unit) == proc and (proc / "exe").readlink() == previous,
+            "The controller process changed during the drain.",
+        )
         cutover = True
         systemctl("stop", unit)
         backup(data, directory)
         # The drain can last a day: check the files again just before they run.
-        require(release_plan.release_identity(plan.release)[1] == plan.checks,
-                "The installed release changed during the drain.")
+        require(
+            release_plan.release_identity(plan.release)[1] == plan.checks,
+            "The installed release changed during the drain.",
+        )
         move_aside(plan.moved, backup_dir)
         write_drop_in(unit, plan.drop)
         systemctl("daemon-reload")
@@ -603,8 +689,10 @@ def activate(args, data, source, receipt):
         systemctl("start", unit)
         ready(port, id_, args.startup_timeout, exe=binary, unit=unit)
         active = process_environment(live_process(unit))
-        require(all(active.get(name) == value for name, value in plan.bound.items()),
-                "The running controller differs from the release.")
+        require(
+            all(active.get(name) == value for name, value in plan.bound.items()),
+            "The running controller differs from the release.",
+        )
         for name, value in active.items():
             if name.startswith("BREWERY_") and value.startswith("/"):
                 require(not (reason := plan.places.problem(value)), f"{name}: {value}: {reason}.")
@@ -663,26 +751,55 @@ def main():
     front.add_argument("--no-bridge", action="store_true", help="This host has no gateway")
     parser.add_argument("--front-url", help="https://HOST:8443/api/state through the gateway")
     parser.add_argument("--front-ca", help="CA certificate of the gateway")
-    parser.add_argument("--install-root", type=Path, default=data_home / "model-brewery/releases",
-                        help="Releases are installed to <root>/<revision>")
-    parser.add_argument("--set", action="append", default=[], metavar="NAME=PATH",
-                        help="Use this path for a variable that the release does not contain")
-    parser.add_argument("--drop", action="append", default=[], metavar="NAME",
-                        help="Remove this variable: turn its feature off")
-    parser.add_argument("--rebind", action="append", default=[], metavar="OLD=NEW",
-                        help="Replace a path prefix in the environment and worker files")
-    parser.add_argument("--external", action="append", default=[], type=Path, metavar="DIRECTORY",
-                        help="A stable directory outside releases, for models or staged workers")
-    parser.add_argument("--dispatch-config", type=Path,
-                        help="Host list to use. Default: the release, else the running one")
+    parser.add_argument(
+        "--install-root",
+        type=Path,
+        default=data_home / "model-brewery/releases",
+        help="Releases are installed to <root>/<revision>",
+    )
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="NAME=PATH",
+        help="Use this path for a variable that the release does not contain",
+    )
+    parser.add_argument(
+        "--drop",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="Remove this variable: turn its feature off",
+    )
+    parser.add_argument(
+        "--rebind",
+        action="append",
+        default=[],
+        metavar="OLD=NEW",
+        help="Replace a path prefix in the environment and worker files",
+    )
+    parser.add_argument(
+        "--external",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="DIRECTORY",
+        help="A stable directory outside releases, for models or staged workers",
+    )
+    parser.add_argument(
+        "--dispatch-config", type=Path, help="Host list to use. Default: the release, else the running one"
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print the plan and change nothing")
     parser.add_argument("--drain-timeout", type=int, default=86400, help="Drain time limit in seconds")
     parser.add_argument("--startup-timeout", type=int, default=90, help="Startup time limit in seconds")
     parser.add_argument("release", type=Path, help="Built release with REVISION and SHA256SUMS")
     args = parser.parse_args()
     units = [args.unit] + ([args.bridge_unit] if args.bridge_unit else [])
-    if (not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.service", unit) for unit in units)
-            or not 1 <= args.port <= 65535 or min(args.drain_timeout, args.startup_timeout) < 1):
+    if (
+        not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.service", unit) for unit in units)
+        or not 1 <= args.port <= 65535
+        or min(args.drain_timeout, args.startup_timeout) < 1
+    ):
         parser.error("Use a service unit name, a valid port and positive time limits.")
     if bool(args.bridge_unit) != bool(args.front_url):
         parser.error("Give --front-url with --bridge-unit, and not without it.")
@@ -702,9 +819,12 @@ def main():
             signal.signal(number, interrupted)
     try:
         data = args.data.resolve(strict=True)
-        require(data.is_dir() and data.stat().st_uid == os.getuid()
-                and stat.S_IMODE(data.stat().st_mode) == 0o700,
-                "Set the controller data directory owner to this user and mode to 0700.")
+        require(
+            data.is_dir()
+            and data.stat().st_uid == os.getuid()
+            and stat.S_IMODE(data.stat().st_mode) == 0o700,
+            "Set the controller data directory owner to this user and mode to 0700.",
+        )
         release = args.release.resolve(strict=True)
         if args.dry_run:
             plan = Plan(args, data, release, "dry-run")

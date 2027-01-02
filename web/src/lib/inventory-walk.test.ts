@@ -38,7 +38,9 @@ afterEach(() => {
 describe('expectedSourceSha', () => {
   it('prefers bundle_sha256 for HF models and falls back to sha256', () => {
     expect(expectedSourceSha({ kind: 'hf', bundle_sha256: SHA_A, sha256: SHA_B })).toBe(SHA_A);
-    expect(expectedSourceSha({ kind: 'hf', bundle_sha256: 'not-a-sha', sha256: SHA_B })).toBe(SHA_B);
+    expect(expectedSourceSha({ kind: 'hf', bundle_sha256: 'not-a-sha', sha256: SHA_B })).toBe(
+      SHA_B,
+    );
     expect(expectedSourceSha({ kind: 'gguf', bundle_sha256: SHA_A, sha256: SHA_B })).toBe(SHA_B);
     expect(expectedSourceSha({ kind: 'gguf', sha256: 'bad' })).toBeUndefined();
   });

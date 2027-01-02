@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Propose selected GGUF or HGN weight edits from calibration; never apply them."""
+
 import argparse
 import hashlib
 import json
@@ -43,9 +44,15 @@ def batch(path, shape):
     arrays = []
     for key, width in (("activations", shape[1]), ("targets", shape[0])):
         rows = obj[key]
-        if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ROWS or any(
-            not isinstance(row, list) or len(row) != width
-            or any(type(value) not in (float, int) for value in row) for row in rows
+        if (
+            not isinstance(rows, list)
+            or not 1 <= len(rows) <= MAX_ROWS
+            or any(
+                not isinstance(row, list)
+                or len(row) != width
+                or any(type(value) not in (float, int) for value in row)
+                for row in rows
+            )
         ):
             raise ValueError(f"{key} must have 1–1024 rows of {width} numbers")
         arr = np.asarray(rows, dtype=np.float64)
@@ -62,10 +69,15 @@ def coordinates(text, shape):
     if len(text) > 8192:
         raise ValueError("coordinate selection is too large")
     values = json.loads(text)
-    if not isinstance(values, list) or not 1 <= len(values) <= MAX_COORDINATES or any(
-        not isinstance(item, list) or len(item) != 2
-        or any(type(i) is not int or not 0 <= i < n for i, n in zip(item, shape))
-        for item in values
+    if (
+        not isinstance(values, list)
+        or not 1 <= len(values) <= MAX_COORDINATES
+        or any(
+            not isinstance(item, list)
+            or len(item) != 2
+            or any(type(i) is not int or not 0 <= i < n for i, n in zip(item, shape))
+            for item in values
+        )
     ):
         raise ValueError("select 1–128 in-bounds [row,col] coordinates")
     points = sorted(map(tuple, values))
@@ -183,8 +195,11 @@ def tune(args):
             return bounded_round(dtype, float(matrix[r, c]), ideal, cap)
 
         tuned, before, after = fit(matrix, project, x, targets, points)
-        edits = [{"tensor": args.tensor, "index": [r, c], "op": "set", "value": float(tuned[r, c])}
-                 for r, c in points if tuned[r, c] != matrix[r, c]]
+        edits = [
+            {"tensor": args.tensor, "index": [r, c], "op": "set", "value": float(tuned[r, c])}
+            for r, c in points
+            if tuned[r, c] != matrix[r, c]
+        ]
         proposal = propose(source, edits)
         if any(edit["after"] != tuned[tuple(edit["index"])] for edit in proposal["edits"]):
             raise ValueError("proposal differs from measured stored values")
@@ -202,8 +217,11 @@ def tune(args):
         "proposed": len(edits),
         "max_update": cap,
         "calibration": {"before_mse": before, "after_mse": after},
-        "held_out": {"before_mse": held_before, "after_mse": held_after,
-                     "regression": held_after > held_before},
+        "held_out": {
+            "before_mse": held_before,
+            "after_mse": held_after,
+            "regression": held_after > held_before,
+        },
     }
     return proposal, report
 
@@ -212,7 +230,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog="Each split is JSON with activations and targets. Weights are [output,input]. "
-               "Writes a proposal to stdout and the separate MSE report to stderr.",
+        "Writes a proposal to stdout and the separate MSE report to stderr.",
     )
     parser.add_argument("source", type=Path)
     parser.add_argument("--source-sha256", required=True)

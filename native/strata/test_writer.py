@@ -34,8 +34,9 @@ PLE_SPEC_PIN = "11f2bb7726654b29bbf84b561358a41688fd2598f0d9ab5a2900f7229ba8fd15
 
 
 def cli(*args):
-    return subprocess.run([sys.executable, str(HERE / "writer.py"), *map(str, args)],
-                          capture_output=True, text=True, timeout=20)
+    return subprocess.run(
+        [sys.executable, str(HERE / "writer.py"), *map(str, args)], capture_output=True, text=True, timeout=20
+    )
 
 
 def write_direct(path, raw):
@@ -53,14 +54,25 @@ def native_receipt(ple_path):
     """The production receipt shape, including the held-companion publication."""
     spec = json.loads((PLE / "native-spec.json").read_bytes())
     st = os.stat(ple_path)
-    return {"schema_version": 1, "mode": "native", "source": spec["source"], "donor": spec["donor"],
-            "coverage": spec["coverage"], "evidence": spec["evidence"],
-            "publication": {"dev": st.st_dev, "ino": st.st_ino,
-                            "bytes": st.st_size, "mtime_ns": st.st_mtime_ns},
-            "output": {"sha256": "a" * 64, "size_bytes": 11520226288},
-            "format": {"gguf_version": 3, "tensor_name": "per_layer_token_embd.weight",
-                       "shape": [128, 160003086], "ggml_type": 20, "tensor_offset": 0,
-                       "data_start": 4096, "row_bytes": 72}}
+    return {
+        "schema_version": 1,
+        "mode": "native",
+        "source": spec["source"],
+        "donor": spec["donor"],
+        "coverage": spec["coverage"],
+        "evidence": spec["evidence"],
+        "publication": {"dev": st.st_dev, "ino": st.st_ino, "bytes": st.st_size, "mtime_ns": st.st_mtime_ns},
+        "output": {"sha256": "a" * 64, "size_bytes": 11520226288},
+        "format": {
+            "gguf_version": 3,
+            "tensor_name": "per_layer_token_embd.weight",
+            "shape": [128, 160003086],
+            "ggml_type": 20,
+            "tensor_offset": 0,
+            "data_start": 4096,
+            "row_bytes": 72,
+        },
+    }
 
 
 class Writer(unittest.TestCase):
@@ -76,7 +88,7 @@ class Writer(unittest.TestCase):
             self.assertEqual(receipt["sha256"], hashlib.sha256(raw).hexdigest())
             for sid in range(6):
                 off, length, digest = struct.unpack_from("<QQ32s", raw, 32 + 64 * sid)
-                self.assertEqual(hashlib.sha256(raw[off:off+length]).digest(), digest)
+                self.assertEqual(hashlib.sha256(raw[off : off + length]).digest(), digest)
             s = PUBLIC.Strata(str(out))
             try:
                 for fmt in ("S3_K", "S4_K", "S5_K", "S6_K", "S8_K"):
@@ -92,16 +104,16 @@ class Writer(unittest.TestCase):
                     self.assertEqual(ent[0], eid)
                     self.assertEqual(ent[5], (1 - eid) * ent[6])
                     off = s.sec[4][0] + ent[5]
-                    scale = np.frombuffer(raw[off:off+512], dtype="<f2")
+                    scale = np.frombuffer(raw[off : off + 512], dtype="<f2")
                     self.assertEqual(scale[5 + eid], 2)
-                    gu = PUBLIC.decode_sk(raw[off + 512:off + ent[7]], "S3_K").reshape(512, 256)
+                    gu = PUBLIC.decode_sk(raw[off + 512 : off + ent[7]], "S3_K").reshape(512, 256)
                     gu = PUBLIC.fwht128_cols(gu)
                     self.assertAlmostEqual(gu[5 + eid, 11 + eid], 1.5 + eid, places=2)
                     self.assertAlmostEqual(gu[256 + 5 + eid, 11 + eid], -0.5 - eid, places=2)
-                    down = PUBLIC.decode_sk(raw[off + ent[7]:off + ent[7] + 262], "S8_K")
+                    down = PUBLIC.decode_sk(raw[off + ent[7] : off + ent[7] + 262], "S8_K")
                     down = PUBLIC.fwht128_cols(down) / scale
                     self.assertAlmostEqual(down[5 + eid], 0.75 + eid, places=2)
-                    self.assertEqual(np.count_nonzero(np.abs(down) > .002), 1)
+                    self.assertEqual(np.count_nonzero(np.abs(down) > 0.002), 1)
             finally:
                 s.mm.close()
                 s.f.close()
@@ -130,12 +142,26 @@ class Writer(unittest.TestCase):
     def test_production_cli_rejects_non_native_receipts(self):
         with tempfile.TemporaryDirectory(dir=HERE) as directory:
             directory = Path(directory)
-            out, ple, donor, rec = [directory / n for n in
-                                   ("derived.strata", PLE_NAME, "donor.gguf", RECEIPT_NAME)]
+            out, ple, donor, rec = [
+                directory / n for n in ("derived.strata", PLE_NAME, "donor.gguf", RECEIPT_NAME)
+            ]
             ple.write_bytes(b"GGUF")
             donor.write_bytes(b"GGUF")
-            argv = ["write", out, "--source-dir", directory, "--layout-dir", LAYOUT, "--ple", ple,
-                    "--ple-receipt", rec, "--ple-donor", donor, "--accept-native-nondraft-only"]
+            argv = [
+                "write",
+                out,
+                "--source-dir",
+                directory,
+                "--layout-dir",
+                LAYOUT,
+                "--ple",
+                ple,
+                "--ple-receipt",
+                rec,
+                "--ple-donor",
+                donor,
+                "--accept-native-nondraft-only",
+            ]
             for mode in ("fixture", "engineering", None):
                 rec.write_text(json.dumps({"schema_version": 1, "mode": mode}))
                 rejected = cli(*argv)
@@ -148,13 +174,18 @@ class Writer(unittest.TestCase):
                 self.assertIn("unrecognized arguments", rejected.stderr)
 
     def test_production_uses_the_pinned_verifier_on_opened_files(self):
-        for name, pin in (("ple.py", PLE_PIN), ("native-spec.json", PLE_SPEC_PIN),
-                          ("ple_direct.py", PLE_DIRECT_SCRIPT_PIN), ("direct_hash.py", PLE_DIRECT_IO_PIN)):
+        for name, pin in (
+            ("ple.py", PLE_PIN),
+            ("native-spec.json", PLE_SPEC_PIN),
+            ("ple_direct.py", PLE_DIRECT_SCRIPT_PIN),
+            ("direct_hash.py", PLE_DIRECT_IO_PIN),
+        ):
             self.assertEqual(hashlib.sha256((PLE / name).read_bytes()).hexdigest(), pin)
         with tempfile.TemporaryDirectory(dir=HERE) as directory:
             directory = Path(directory)
-            out, ple, donor, rec = [directory / n for n in
-                                   ("derived.strata", PLE_NAME, "donor.gguf", RECEIPT_NAME)]
+            out, ple, donor, rec = [
+                directory / n for n in ("derived.strata", PLE_NAME, "donor.gguf", RECEIPT_NAME)
+            ]
             spec = json.loads((PLE / "native-spec.json").read_bytes())
             # No model bytes: use the exact native header with sparse empty
             # payload. The real verifier rejects it at bounded row witnesses.
@@ -169,8 +200,21 @@ class Writer(unittest.TestCase):
             with donor.open("wb") as f:
                 f.truncate(spec["donor"]["size_bytes"])
             want = native_receipt(ple)
-            argv = ["write", out, "--source-dir", directory, "--layout-dir", LAYOUT, "--ple", ple,
-                    "--ple-receipt", rec, "--ple-donor", donor, "--accept-native-nondraft-only"]
+            argv = [
+                "write",
+                out,
+                "--source-dir",
+                directory,
+                "--layout-dir",
+                LAYOUT,
+                "--ple",
+                ple,
+                "--ple-receipt",
+                rec,
+                "--ple-donor",
+                donor,
+                "--accept-native-nondraft-only",
+            ]
             for field, key, bad, diagnostic in [
                 ("source", "revision", "0" * 40, "source does not match"),
                 ("donor", "sha256", "0" * 64, "native GGUF layout"),
@@ -187,8 +231,10 @@ class Writer(unittest.TestCase):
             rec.write_text(json.dumps(want))
             result = cli(*argv)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("independent native PLE verification failed: PLE verify-fd: IQ4_NL row witness mismatch",
-                          result.stderr)
+            self.assertIn(
+                "independent native PLE verification failed: PLE verify-fd: IQ4_NL row witness mismatch",
+                result.stderr,
+            )
             self.assertFalse(out.exists())
             self.assertEqual(set(directory.iterdir()), {ple, donor, rec})
 
@@ -200,8 +246,9 @@ class Writer(unittest.TestCase):
             # The runner imports its sibling direct_hash module by name.
             shutil.copy2(HERE / "direct_hash.py", directory / "direct_hash.py")
             runner = shutil.copy2(HERE / "writer.py", directory / "writer.py")
-            out, ple, donor, rec = [directory / n for n in
-                                   ("derived.strata", PLE_NAME, "donor.gguf", RECEIPT_NAME)]
+            out, ple, donor, rec = [
+                directory / n for n in ("derived.strata", PLE_NAME, "donor.gguf", RECEIPT_NAME)
+            ]
             spec = json.loads((PLE / "native-spec.json").read_bytes())
             mod = runpy.run_path(str(PLE / "ple.py"))
             with ple.open("wb") as f:
@@ -211,14 +258,28 @@ class Writer(unittest.TestCase):
             with donor.open("wb") as f:
                 f.truncate(spec["donor"]["size_bytes"])
             rec.write_text(json.dumps(native_receipt(ple)))
-            argv = ["write", out, "--source-dir", directory, "--layout-dir", LAYOUT, "--ple", ple,
-                    "--ple-receipt", rec, "--ple-donor", donor, "--accept-native-nondraft-only"]
+            argv = [
+                "write",
+                out,
+                "--source-dir",
+                directory,
+                "--layout-dir",
+                LAYOUT,
+                "--ple",
+                ple,
+                "--ple-receipt",
+                rec,
+                "--ple-donor",
+                donor,
+                "--accept-native-nondraft-only",
+            ]
             for name in ("ple.py", "native-spec.json"):
                 target = evidence / name
                 raw = target.read_bytes()
                 target.write_bytes(raw + b"\n")
-                result = subprocess.run([sys.executable, runner, *map(str, argv)], capture_output=True,
-                                        text=True, timeout=20)
+                result = subprocess.run(
+                    [sys.executable, runner, *map(str, argv)], capture_output=True, text=True, timeout=20
+                )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"metadata pin mismatch: {target}", result.stderr)
                 self.assertFalse(out.exists())
@@ -226,23 +287,30 @@ class Writer(unittest.TestCase):
 
     def test_bounded_official_s5_vectors_are_standalone(self):
         sec = (HERE / "evidence" / "official.Balanced.s5").read_bytes()
-        self.assertEqual(hashlib.sha256(sec).hexdigest(),
-                         "1ee7c7f320be9da689ab6d57ff09b44542e02cabd944c5b4b240976f99407092")
-        length, = struct.unpack_from("<I", sec)
-        hdr = json.loads(sec[4:4+length])
+        self.assertEqual(
+            hashlib.sha256(sec).hexdigest(),
+            "1ee7c7f320be9da689ab6d57ff09b44542e02cabd944c5b4b240976f99407092",
+        )
+        (length,) = struct.unpack_from("<I", sec)
+        hdr = json.loads(sec[4 : 4 + length])
         self.assertEqual(hdr["seed"], 20261128)
-        b = sec[4+length:]
+        b = sec[4 + length :]
         for r in hdr["records"]:
             n, off, size = r["n_elems"], r["enc_offset"], r["enc_bytes"]
-            got = PUBLIC.decode_sk(b[off:off+size], r["code"])
+            got = PUBLIC.decode_sk(b[off : off + size], r["code"])
             expected = np.frombuffer(b, "<f2", n, r["dec_f16_offset"])
             rounded = got.astype("<f2")
-            self.assertTrue(np.all(np.abs(rounded.astype("f4") - expected.astype("f4"))
-                                   <= np.abs(np.spacing(expected)).astype("f4")))
+            self.assertTrue(
+                np.all(
+                    np.abs(rounded.astype("f4") - expected.astype("f4"))
+                    <= np.abs(np.spacing(expected)).astype("f4")
+                )
+            )
             x = np.frombuffer(b, "<f4", n, hdr["x_offset"])
             self.assertAlmostEqual(np.dot(got.astype("f8"), x), r["dot_f32"], places=5)
-            self.assertAlmostEqual(np.dot(got.astype("f8"), PUBLIC.fwht128_cols(x)),
-                                   r["dot_fwht128"], places=5)
+            self.assertAlmostEqual(
+                np.dot(got.astype("f8"), PUBLIC.fwht128_cols(x)), r["dot_fwht128"], places=5
+            )
 
 
 def quantiser_bound(y, code):
@@ -275,7 +343,7 @@ class Memory:
         self.raw = raw
 
     def read_at(self, offset, length):
-        return self.raw[offset:offset + length]
+        return self.raw[offset : offset + length]
 
 
 class Miniature(unittest.TestCase):
@@ -316,9 +384,14 @@ class Miniature(unittest.TestCase):
         length = W.align(offset + (g.hidden * g.ffn // 256) * W.SB[dn])
         directory = b"".join(
             W.EXPERT.pack(e, gu, dn, 0, 1, (layer * g.experts + e) * length, length, offset, 0, 0)
-            for layer in range(g.layers) for e in range(g.experts))
-        aux = {"sq.e8p_tables": 2048, "sq.expert_profile_strp": 8 + 16 * g.layers * g.experts,
-               "sq.rank_map": 2 * g.layers * g.experts}
+            for layer in range(g.layers)
+            for e in range(g.experts)
+        )
+        aux = {
+            "sq.e8p_tables": 2048,
+            "sq.expert_profile_strp": 8 + 16 * g.layers * g.experts,
+            "sq.rank_map": 2 * g.layers * g.experts,
+        }
         trunk, at = [], 0
         for name, size in aux.items():
             trunk.append(dict(name=name, format="BF16", offset=at, bytes=size))
@@ -333,8 +406,10 @@ class Miniature(unittest.TestCase):
 
     def test_prepare_and_write(self):
         g, source, layout, data = self.layout()
-        with tempfile.TemporaryDirectory(dir=HERE) as directory, \
-                mock.patch.object(W, "layout", lambda *_: layout):
+        with (
+            tempfile.TemporaryDirectory(dir=HERE) as directory,
+            mock.patch.object(W, "layout", lambda *_: layout),
+        ):
             out = Path(directory) / "mini.strata"
             parts, pro = W.prepare(source, LAYOUT, geometry=g)
             receipt = W.emit(out, parts, pro)
@@ -344,7 +419,7 @@ class Miniature(unittest.TestCase):
 
             def decoded(at, code, shape):
                 size = shape[0] * shape[1] // 256 * W.SB[code]
-                return PUBLIC.decode_sk(raw[at:at + size], f"S{code}_K").reshape(shape)
+                return PUBLIC.decode_sk(raw[at : at + size], f"S{code}_K").reshape(shape)
 
             def check(got, bits, code):
                 y = W.fwht128(W.bf16(bits))
@@ -360,32 +435,43 @@ class Miniature(unittest.TestCase):
             bits = data[f"{W.ROOT}1.mlp.experts.gate_up_proj"][expert]
             check(decoded(at, self.CODES[0], bits.shape), bits, self.CODES[0])
             bits = data[f"{W.ROOT}1.mlp.experts.down_proj"][expert]
-            check(decoded(receipt["sections"]["4"][0] + entry[5] + entry[7], self.CODES[1], bits.shape),
-                  bits, self.CODES[1])
+            check(
+                decoded(receipt["sections"]["4"][0] + entry[5] + entry[7], self.CODES[1], bits.shape),
+                bits,
+                self.CODES[1],
+            )
 
     def test_manifest_must_fill_the_template_section(self):
         g, source, layout, _ = self.layout()
         layout[3][0] = 2 * W.PAGE
-        with mock.patch.object(W, "layout", lambda *_: layout), \
-                self.assertRaisesRegex(ValueError, "manifest section"):
+        with (
+            mock.patch.object(W, "layout", lambda *_: layout),
+            self.assertRaisesRegex(ValueError, "manifest section"),
+        ):
             W.prepare(source, LAYOUT, geometry=g)
 
 
 class Publication(unittest.TestCase):
     def test_sigterm_removes_the_partial_pack(self):
-        stall = ("import sys, time, writer as W\n"
-                 "real = W.example\n"
-                 "def example():\n"
-                 "    parts, pro = real()\n"
-                 "    parts[1] = lambda out: (print('ready', flush=True), time.sleep(60))\n"
-                 "    return parts, pro\n"
-                 "W.example = example\n"
-                 "sys.argv = ['writer.py', 'fixture', sys.argv[1]]\n"
-                 "W.main()\n")
+        stall = (
+            "import sys, time, writer as W\n"
+            "real = W.example\n"
+            "def example():\n"
+            "    parts, pro = real()\n"
+            "    parts[1] = lambda out: (print('ready', flush=True), time.sleep(60))\n"
+            "    return parts, pro\n"
+            "W.example = example\n"
+            "sys.argv = ['writer.py', 'fixture', sys.argv[1]]\n"
+            "W.main()\n"
+        )
         with tempfile.TemporaryDirectory(dir=HERE) as directory:
             env = dict(os.environ, PYTHONPATH=str(HERE), PYTHONDONTWRITEBYTECODE="1")
-            with subprocess.Popen([sys.executable, "-c", stall, str(Path(directory) / "p.strata")],
-                                  stdout=subprocess.PIPE, text=True, env=env) as child:
+            with subprocess.Popen(
+                [sys.executable, "-c", stall, str(Path(directory) / "p.strata")],
+                stdout=subprocess.PIPE,
+                text=True,
+                env=env,
+            ) as child:
                 self.assertEqual(child.stdout.readline(), "ready\n")
                 self.assertEqual(len(os.listdir(directory)), 1)
                 child.terminate()
@@ -396,8 +482,10 @@ class Publication(unittest.TestCase):
     def test_output_directory_is_probed_with_one_page(self):
         with tempfile.TemporaryDirectory(dir=HERE) as directory:
             W.probe_output(Path(directory))
-            with mock.patch.object(W.d, "extent_flags", return_value=0x8), \
-                    self.assertRaisesRegex(ValueError, "extents"):
+            with (
+                mock.patch.object(W.d, "extent_flags", return_value=0x8),
+                self.assertRaisesRegex(ValueError, "extents"),
+            ):
                 W.probe_output(Path(directory))
             self.assertEqual(os.listdir(directory), [])
 
@@ -409,31 +497,59 @@ class Publication(unittest.TestCase):
 
 def mini_ple_spec(source):
     """A tiny native-spec-shaped per-source PLE evidence record."""
-    return {"source": source,
-            "donor": {"repo": "example/donor-gguf", "revision": "c" * 40, "path": "d.gguf",
-                      "llama_cpp_revision": "e" * 40, "sha256": "d" * 64, "shape": [128, 512],
-                      "size_bytes": 8192, "data_start": 4096, "tensor_offset": 0},
-            "coverage": {"alignment_rows": 512, "emitted_rows": 512, "padding_rows": 0,
-                         "shard_count": 1, "shard_rows": 512, "source_rows": 512},
-            "hash_arrays": {"layer_multipliers": [1, 2, 3], "head_offsets": [0],
-                            "head_vocab_sizes": [512]},
-            "witnesses": {"0": "d" * 64, "511": "d" * 64},
-            "evidence": {}}
+    return {
+        "source": source,
+        "donor": {
+            "repo": "example/donor-gguf",
+            "revision": "c" * 40,
+            "path": "d.gguf",
+            "llama_cpp_revision": "e" * 40,
+            "sha256": "d" * 64,
+            "shape": [128, 512],
+            "size_bytes": 8192,
+            "data_start": 4096,
+            "tensor_offset": 0,
+        },
+        "coverage": {
+            "alignment_rows": 512,
+            "emitted_rows": 512,
+            "padding_rows": 0,
+            "shard_count": 1,
+            "shard_rows": 512,
+            "source_rows": 512,
+        },
+        "hash_arrays": {"layer_multipliers": [1, 2, 3], "head_offsets": [0], "head_vocab_sizes": [512]},
+        "witnesses": {"0": "d" * 64, "511": "d" * 64},
+        "evidence": {},
+    }
 
 
 def mini_receipt(ple_path, spec):
     """The production receipt shape for the mini spec, bound to the held file."""
     st = os.stat(ple_path)
     rows = spec["coverage"]["emitted_rows"]
-    return {"schema_version": 1, "mode": "native", "source": spec["source"], "donor": spec["donor"],
-            "coverage": spec["coverage"], "evidence": spec.get("evidence", {}),
-            "publication": {"dev": st.st_dev, "ino": st.st_ino, "bytes": st.st_size,
-                            "mtime_ns": st.st_mtime_ns},
-            "output": {"sha256": hashlib.sha256(ple_path.read_bytes()).hexdigest(),
-                       "size_bytes": 4096 + rows * 72},
-            "format": {"gguf_version": 3, "tensor_name": "per_layer_token_embd.weight",
-                       "shape": [128, rows], "ggml_type": 20, "tensor_offset": 0,
-                       "data_start": 4096, "row_bytes": 72}}
+    return {
+        "schema_version": 1,
+        "mode": "native",
+        "source": spec["source"],
+        "donor": spec["donor"],
+        "coverage": spec["coverage"],
+        "evidence": spec.get("evidence", {}),
+        "publication": {"dev": st.st_dev, "ino": st.st_ino, "bytes": st.st_size, "mtime_ns": st.st_mtime_ns},
+        "output": {
+            "sha256": hashlib.sha256(ple_path.read_bytes()).hexdigest(),
+            "size_bytes": 4096 + rows * 72,
+        },
+        "format": {
+            "gguf_version": 3,
+            "tensor_name": "per_layer_token_embd.weight",
+            "shape": [128, rows],
+            "ggml_type": 20,
+            "tensor_offset": 0,
+            "data_start": 4096,
+            "row_bytes": 72,
+        },
+    }
 
 
 class SourceManifest(unittest.TestCase):
@@ -441,23 +557,32 @@ class SourceManifest(unittest.TestCase):
 
     def test_hash_arrays_must_match_source_integer_bytes(self):
         spec = W.production_ple_spec(PLE)
+
         class File:
             def read_at(self, offset, length):
-                return self.raw[offset:offset + length]
+                return self.raw[offset : offset + length]
+
         class Source:
             index = {}
             files = {}
+
         source = Source()
-        for key, suffix in (("layer_multipliers", "layer_multipliers"),
-                            ("head_offsets", "ngram_heads_offsets"),
-                            ("head_vocab_sizes", "ngram_heads_vocab_sizes")):
+        for key, suffix in (
+            ("layer_multipliers", "layer_multipliers"),
+            ("head_offsets", "ngram_heads_offsets"),
+            ("head_vocab_sizes", "ngram_heads_vocab_sizes"),
+        ):
             name = W.ROOT + "1.ple.ple_embedding." + suffix
             source.index[name] = key
             values = spec["hash_arrays"][key]
             f = File()
             f.raw = struct.pack(f"<{len(values)}q", *values)
-            source.files[key] = (f, (0, 0, len(f.raw)), 0, {
-                name: {"dtype": "I64", "shape": [len(values)], "data_offsets": [0, len(f.raw)]}})
+            source.files[key] = (
+                f,
+                (0, 0, len(f.raw)),
+                0,
+                {name: {"dtype": "I64", "shape": [len(values)], "data_offsets": [0, len(f.raw)]}},
+            )
         W.check_ple_constants(source, spec)
         f = source.files["layer_multipliers"][0]
         f.raw = bytes([f.raw[0] ^ 1]) + f.raw[1:]
@@ -477,17 +602,24 @@ class SourceManifest(unittest.TestCase):
             "config.json": {"size": len(config), "sha256": hashlib.sha256(config).hexdigest()},
         }
         for i, name in enumerate(shards):
-            header = json.dumps({f"t.{i}": {"dtype": "BF16", "shape": [1, 1], "data_offsets": [0, 2]}}).encode()
+            header = json.dumps(
+                {f"t.{i}": {"dtype": "BF16", "shape": [1, 1], "data_offsets": [0, 2]}}
+            ).encode()
             raw = struct.pack("<Q", len(header)) + header + b"\0\0"
             write_direct(directory / name, raw)
             files[name] = {"size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
         return files
 
     def manifest(self, files, **overrides):
-        source = overrides.pop("source", {"repo": "example/Qwen4-35B-A3B-edit", "revision": "a" * 40,
-                                          "tree_sha256": "b" * 64})
-        man = {"schema_version": 1, "source": source, "files": files,
-               "ple": overrides.pop("ple", mini_ple_spec(source))}
+        source = overrides.pop(
+            "source", {"repo": "example/Qwen4-35B-A3B-edit", "revision": "a" * 40, "tree_sha256": "b" * 64}
+        )
+        man = {
+            "schema_version": 1,
+            "source": source,
+            "files": files,
+            "ple": overrides.pop("ple", mini_ple_spec(source)),
+        }
         man.update(overrides)
         return man
 
@@ -542,13 +674,20 @@ class SourceManifest(unittest.TestCase):
             variants = {
                 "schema_version": self.manifest(files, schema_version=2),
                 "missing ple": self.manifest(files) | {"ple": None},
-                "uppercase donor": self.manifest(files, ple=mini_ple_spec(good["source"])
-                                                 | {"donor": mini_ple_spec(good["source"])["donor"]
-                                                    | {"sha256": "D" * 64}}),
+                "uppercase donor": self.manifest(
+                    files,
+                    ple=mini_ple_spec(good["source"])
+                    | {"donor": mini_ple_spec(good["source"])["donor"] | {"sha256": "D" * 64}},
+                ),
                 "no witnesses": self.manifest(files, ple=mini_ple_spec(good["source"]) | {"witnesses": {}}),
-                "thirty-two shards": {**good, "files": {k: v for k, v in files.items()
-                                                        if k != "model-00033-of-00033.safetensors"}},
-                "extra entry": {**good, "files": files | {"edit-record.json": {"size": 1, "sha256": "d" * 64}}},
+                "thirty-two shards": {
+                    **good,
+                    "files": {k: v for k, v in files.items() if k != "model-00033-of-00033.safetensors"},
+                },
+                "extra entry": {
+                    **good,
+                    "files": files | {"edit-record.json": {"size": 1, "sha256": "d" * 64}},
+                },
                 "non-hex size": {**good, "files": files | {"config.json": {"size": "x", "sha256": "c" * 64}}},
             }
             for label, man in variants.items():
@@ -557,7 +696,9 @@ class SourceManifest(unittest.TestCase):
                     W.read_source_manifest(path)
             duplicates = self.write_manifest(directory, good)
             text = duplicates.read_text()
-            duplicates.write_text(text.replace('"schema_version": 1', '"schema_version": 1, "schema_version": 1', 1))
+            duplicates.write_text(
+                text.replace('"schema_version": 1', '"schema_version": 1, "schema_version": 1', 1)
+            )
             with self.assertRaises(ValueError):
                 W.read_source_manifest(duplicates)
 
@@ -565,8 +706,7 @@ class SourceManifest(unittest.TestCase):
         # The production pinned PLE evidence belongs to the pinned source; a
         # manifest for a different source may not reuse it as its PLE binding.
         pinned = json.loads((PLE / "native-spec.json").read_bytes())
-        dummy = {f"model-{i:05d}-of-00033.safetensors": {"size": 1, "sha256": "e" * 64}
-                 for i in range(1, 34)}
+        dummy = {f"model-{i:05d}-of-00033.safetensors": {"size": 1, "sha256": "e" * 64} for i in range(1, 34)}
         dummy["model.safetensors.index.json"] = dummy["config.json"] = {"size": 1, "sha256": "e" * 64}
         with tempfile.TemporaryDirectory(dir=HERE) as directory:
             directory = Path(directory)
@@ -576,8 +716,8 @@ class SourceManifest(unittest.TestCase):
             self.assertIn("does not bind the manifest source", str(caught.exception))
             # With the pinned source declared, the same evidence is accepted.
             man, _ = W.read_source_manifest(
-                self.write_manifest(directory, self.manifest(
-                    dummy, source=pinned["source"], ple=pinned)))
+                self.write_manifest(directory, self.manifest(dummy, source=pinned["source"], ple=pinned))
+            )
             self.assertEqual(man["ple"]["source"], pinned["source"])
 
     def test_receipt_carries_top_level_manifest_sha(self):
@@ -602,8 +742,9 @@ class SourceManifest(unittest.TestCase):
             directory = Path(directory)
             config = (HERE / "evidence" / "edited.config.json").read_bytes()
             files = self.fake_source(directory, config)
-            spec = mini_ple_spec({"repo": "example/Qwen4-35B-A3B-edit", "revision": "a" * 40,
-                                  "tree_sha256": "b" * 64})
+            spec = mini_ple_spec(
+                {"repo": "example/Qwen4-35B-A3B-edit", "revision": "a" * 40, "tree_sha256": "b" * 64}
+            )
             ple, donor, rec = directory / PLE_NAME, directory / "donor.gguf", directory / RECEIPT_NAME
             mod = runpy.run_path(str(PLE / "ple.py"))
             # A companion exactly matching the per-source spec: wrong row width
@@ -613,8 +754,21 @@ class SourceManifest(unittest.TestCase):
                 f.truncate(spec["donor"]["size_bytes"])
             rec.write_text(json.dumps(mini_receipt(ple, spec)))
             mpath = self.write_manifest(directory, self.manifest(files, ple=spec))
-            argv = ["check", "--source-dir", directory, "--layout-dir", LAYOUT, "--ple", ple,
-                    "--ple-receipt", rec, "--ple-donor", donor, "--source-manifest", mpath]
+            argv = [
+                "check",
+                "--source-dir",
+                directory,
+                "--layout-dir",
+                LAYOUT,
+                "--ple",
+                ple,
+                "--ple-receipt",
+                rec,
+                "--ple-donor",
+                donor,
+                "--source-manifest",
+                mpath,
+            ]
             result = cli(*argv)
             # The pinned spec would demand an 11.5 GB companion here; the
             # per-source spec must instead fail inside the pinned verifier.

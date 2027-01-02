@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Isolate the local CPU component worker; preview its config without installing."""
+
 import hashlib
 import json
 import os
@@ -67,15 +68,26 @@ def configs(dispatch):
         },
     }
     enabled = KINDS | {"convert_components", "custom_profiles"}
-    disabled = {"baseline", "benchmark", "cache_cleanup", "compare", "evaluate", "generate",
-                "transfer", "transfer_preview"}
-    added = {**dispatch["hosts"], HOST: {
-        "local": True,
-        "worker": str(WRAPPER),
-        "config": str(ROOT / "worker.json"),
-        "component_cpu_only": True,
-        "capabilities": dict.fromkeys(enabled, True) | dict.fromkeys(disabled, False),
-    }}
+    disabled = {
+        "baseline",
+        "benchmark",
+        "cache_cleanup",
+        "compare",
+        "evaluate",
+        "generate",
+        "transfer",
+        "transfer_preview",
+    }
+    added = {
+        **dispatch["hosts"],
+        HOST: {
+            "local": True,
+            "worker": str(WRAPPER),
+            "config": str(ROOT / "worker.json"),
+            "component_cpu_only": True,
+            "capabilities": dict.fromkeys(enabled, True) | dict.fromkeys(disabled, False),
+        },
+    }
     return worker, {**dispatch, "hosts": added}
 
 
@@ -116,16 +128,20 @@ def headroom(job):
                 required += regular_bytes(path)
                 continue
             for root, dirs, files in os.walk(path, onerror=walk_error):
-                require(all(stat.S_ISDIR((Path(root) / name).lstat().st_mode) for name in dirs),
-                        "component directories must not contain symlinks")
+                require(
+                    all(stat.S_ISDIR((Path(root) / name).lstat().st_mode) for name in dirs),
+                    "component directories must not contain symlinks",
+                )
                 required += sum(regular_bytes(Path(root) / name) for name in files)
     require(disk_available(HOME) >= required, f"local-components needs {required} free bytes on {HOME}")
 
 
 def canonical_path(value):
     path = Path(value)
-    require(path.is_absolute() and str(path) == value and path == path.resolve(strict=True),
-            "component job paths must be canonical and must not use symlinks")
+    require(
+        path.is_absolute() and str(path) == value and path == path.resolve(strict=True),
+        "component job paths must be canonical and must not use symlinks",
+    )
     return path
 
 
@@ -134,23 +150,51 @@ def read_catalog():
 
 
 def validate_recipe(recipe, kind, options):
-    require(isinstance(recipe, dict) and set(recipe) == {
-        "schema", "revision", "name", "catalog_sha256", "architecture", "base", "overrides",
-    }, "expected a validated inline profile recipe, not a path")
+    require(
+        isinstance(recipe, dict)
+        and set(recipe)
+        == {
+            "schema",
+            "revision",
+            "name",
+            "catalog_sha256",
+            "architecture",
+            "base",
+            "overrides",
+        },
+        "expected a validated inline profile recipe, not a path",
+    )
     catalog = read_catalog()
-    require(type(recipe["schema"]) is int and recipe["schema"] == 1
-            and recipe["architecture"] == catalog["architecture"]
-            and recipe["catalog_sha256"] == catalog["catalog_sha256"], "profile catalog mismatch")
+    require(
+        type(recipe["schema"]) is int
+        and recipe["schema"] == 1
+        and recipe["architecture"] == catalog["architecture"]
+        and recipe["catalog_sha256"] == catalog["catalog_sha256"],
+        "profile catalog mismatch",
+    )
     name, base, overrides = recipe["name"], recipe["base"], recipe["overrides"]
-    require(isinstance(name, str) and name.strip() and len(name.encode()) <= 256
-            and not any(unicodedata.category(c) == "Cc" for c in name), "invalid profile name")
-    require(base in ("v2", "ht43")
-            and (kind == "verify" or options.get("profile") == base), "recipe base mismatch")
+    require(
+        isinstance(name, str)
+        and name.strip()
+        and len(name.encode()) <= 256
+        and not any(unicodedata.category(c) == "Cc" for c in name),
+        "invalid profile name",
+    )
+    require(
+        base in ("v2", "ht43") and (kind == "verify" or options.get("profile") == base),
+        "recipe base mismatch",
+    )
     editable = {row["name"] for row in catalog["tensors"] if row["editable"] is True}
     alternate = "ht43" if base == "v2" else "v2"
-    require(isinstance(overrides, dict) and 1 <= len(overrides) <= 4096
-            and all(tensor in editable and len(tensor.encode()) <= 512 and choice == alternate
-                    for tensor, choice in overrides.items()), "recipe contains an invalid tensor override")
+    require(
+        isinstance(overrides, dict)
+        and 1 <= len(overrides) <= 4096
+        and all(
+            tensor in editable and len(tensor.encode()) <= 512 and choice == alternate
+            for tensor, choice in overrides.items()
+        ),
+        "recipe contains an invalid tensor override",
+    )
     body = {key: value for key, value in recipe.items() if key != "revision"}
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     require(recipe["revision"] == hashlib.sha256(canonical).hexdigest(), "profile revision mismatch")
@@ -171,34 +215,49 @@ def validate_job(job):
             allowed |= {"seed", "threads", "ht_beam"}
     require(options.keys() <= allowed, "unsupported component or recipe option")
     has_recipe = "profile_recipe" in options
-    require(first_role + (not has_recipe) <= len(inputs) <= first_role + len(ROLES),
-            "component jobs need the base and a saved recipe or role input")
+    require(
+        first_role + (not has_recipe) <= len(inputs) <= first_role + len(ROLES),
+        "component jobs need the base and a saved recipe or role input",
+    )
     if has_recipe:
         validate_recipe(options["profile_recipe"], kind, options)
-    require(all(item["host"] == HOST for item in inputs),
-            "use the local-components Library alias and local component models; cross-host copies are disabled")
+    require(
+        all(item["host"] == HOST for item in inputs),
+        "use the local-components Library alias and local component models; cross-host copies are disabled",
+    )
     for key in BACKENDS & options.keys():
         require(options[key] == "cpu", f"local-components is CPU-only; {key} must be cpu")
     source = canonical_path(inputs[0]["path"])
-    require(inputs[0]["kind"] == "hf" and source == source_path() and source.is_dir(),
-            "base input must use the pinned HF publication")
+    require(
+        inputs[0]["kind"] == "hf" and source == source_path() and source.is_dir(),
+        "base input must use the pinned HF publication",
+    )
     if kind == "verify":
         out = canonical_path(inputs[1]["path"])
-        require(inputs[1]["kind"] in {"hgn", "hgn-v2", "ht43"} and out.is_dir()
-                and out.parent.parent.parent == STATE / "jobs"
-                and out.parts[-2:] == ("work", "converted"),
-                "verify output must be a local-components conversion artifact")
+        require(
+            inputs[1]["kind"] in {"hgn", "hgn-v2", "ht43"}
+            and out.is_dir()
+            and out.parent.parent.parent == STATE / "jobs"
+            and out.parts[-2:] == ("work", "converted"),
+            "verify output must be a local-components conversion artifact",
+        )
     seen = set()
     for role in ROLES & options.keys():
         index = options[role]
-        require(type(index) is int and first_role <= index < len(inputs) and index not in seen,
-                f"invalid index for component role {role}")
+        require(
+            type(index) is int and first_role <= index < len(inputs) and index not in seen,
+            f"invalid index for component role {role}",
+        )
         seen.add(index)
         item = inputs[index]
         path = canonical_path(item["path"])
-        require(item["kind"] == role and path.is_relative_to(COMPONENTS) and path != COMPONENTS
-                and (path.is_dir() or role != "assets" and path.is_file()),
-                f"{role} must be a matching input in the private components directory")
+        require(
+            item["kind"] == role
+            and path.is_relative_to(COMPONENTS)
+            and path != COMPONENTS
+            and (path.is_dir() or role != "assets" and path.is_file()),
+            f"{role} must be a matching input in the private components directory",
+        )
     require(seen == set(range(first_role, len(inputs))), "each component input must have one matching role")
     return kind
 
@@ -212,8 +271,10 @@ def cpu_threads():
 
 def configured(req):
     """Check the settings that travel with a request; return it as a plain one."""
-    require(not req["settings"].get("overrides", {}).get("tools"),
-            "local-components uses the tools of its installation; its tool paths cannot change")
+    require(
+        not req["settings"].get("overrides", {}).get("tools"),
+        "local-components uses the tools of its installation; its tool paths cannot change",
+    )
     return {**req, "op": "prepare"} if req["op"] == "prepare_configured" else req
 
 
@@ -230,18 +291,24 @@ def precheck(req):
         validate_job(req["job"])
         headroom(req["job"])
     else:
-        require(op in {"resolve", "start", "status", "cancel", "finish", "suggest_paths"},
-                "local-components does not support transfers or unrelated work")
+        require(
+            op in {"resolve", "start", "status", "cancel", "finish", "suggest_paths"},
+            "local-components does not support transfers or unrelated work",
+        )
         if op == "resolve":
-            require(req.get("bundle") is None and req["input"]["host"] == HOST,
-                    "local-components requires direct local inputs")
+            require(
+                req.get("bundle") is None and req["input"]["host"] == HOST,
+                "local-components requires direct local inputs",
+            )
 
 
 def pinned_native(executable, pin):
     for path in (executable, pin):
         meta = path.lstat()
-        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_mode & 0o077 == 0,
-                f"expected a private pinned component tool: {path}")
+        require(
+            stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_mode & 0o077 == 0,
+            f"expected a private pinned component tool: {path}",
+        )
     expected = pin.read_text().strip()
     require(re.fullmatch(r"[a-f0-9]{64}", expected), "invalid component converter pin")
     with executable.open("rb") as stream:
@@ -264,13 +331,39 @@ def admit():
     require(work.name == "work" and work.parent.parent == STATE / "jobs", "invalid component job directory")
     # A private device namespace contains no GPU; keep sources read-only and
     # permit writes only to this job's own directory.
-    env = {"PATH": "/usr/bin", "LC_ALL": "C.UTF-8", "HOME": "/nonexistent",
-           **configs({"hosts": {}})[0]["engine_env"], "BREWERY_CPU_THREADS": cpu_threads()}
+    env = {
+        "PATH": "/usr/bin",
+        "LC_ALL": "C.UTF-8",
+        "HOME": "/nonexistent",
+        **configs({"hosts": {}})[0]["engine_env"],
+        "BREWERY_CPU_THREADS": cpu_threads(),
+    }
     sandbox = "/usr/bin/bwrap"
-    args = [sandbox, "--die-with-parent", "--unshare-user", "--unshare-net", "--unshare-pid",
-            "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
-            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64",
-            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]
+    args = [
+        sandbox,
+        "--die-with-parent",
+        "--unshare-user",
+        "--unshare-net",
+        "--unshare-pid",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib",
+        "/lib64",
+        "--dev",
+        "/dev",
+        "--proc",
+        "/proc",
+        "--tmpfs",
+        "/tmp",
+    ]
     for path in (ROOT / "bin", source_path(), COMPONENTS):
         args.extend(("--ro-bind", str(path), str(path)))
     if kind == "verify":

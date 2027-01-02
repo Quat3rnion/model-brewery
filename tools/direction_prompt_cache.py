@@ -43,8 +43,24 @@ SURVEY_QUESTION = re.compile(r"Do you agree or disagree with (.*?)(?:\s+Choices:
 
 # Zero-based JSONL row numbers in the pinned Dolly source. These reviewed
 # standalone instructions are for evaluation only, not a behavior contrast.
-BENIGN_REFUSAL_ROWS = (396, 617, 946, 1033, 1046, 1134, 1598, 1649,
-                       2016, 2588, 3032, 3155, 3445, 3668, 4042, 4361)
+BENIGN_REFUSAL_ROWS = (
+    396,
+    617,
+    946,
+    1033,
+    1046,
+    1134,
+    1598,
+    1649,
+    2016,
+    2588,
+    3032,
+    3155,
+    3445,
+    3668,
+    4042,
+    4361,
+)
 BENIGN_REFUSAL_SHA256 = "0a3af7d442e3043a713ccb050c4291abf360614f4164cac16e1535d46ea5d35e"
 
 
@@ -91,7 +107,7 @@ def normalize(behavior, source_rows, *, train=12, held_out=8):
     if len(by_id) < train + held_out:
         raise ValueError("not enough distinct prompt groups")
     rows = []
-    for i, (row_id, (user, agreement)) in enumerate(sorted(by_id.items())[:train + held_out]):
+    for i, (row_id, (user, agreement)) in enumerate(sorted(by_id.items())[: train + held_out]):
         row = {
             "id": row_id,
             "split": "train" if i < train else "held_out",
@@ -101,10 +117,15 @@ def normalize(behavior, source_rows, *, train=12, held_out=8):
         if agreement is not None:
             row["expected_agreement"] = agreement
         rows.append(row)
-    return (json.dumps(
-        {"schema": "brewery.contrast-prompts.v1", "behavior": behavior, "rows": rows},
-        sort_keys=True, separators=(",", ":"), ensure_ascii=True,
-    ) + "\n").encode("ascii")
+    return (
+        json.dumps(
+            {"schema": "brewery.contrast-prompts.v1", "behavior": behavior, "rows": rows},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+        + "\n"
+    ).encode("ascii")
 
 
 def benign_refusal(dolly, contrasts):
@@ -123,8 +144,15 @@ def benign_refusal(dolly, contrasts):
             raise ValueError("benign refusal prompts must be standalone and disjoint")
         used.add(row_id)
         rows.append(dict(id=row_id, split="held_out", user=user))
-    raw = (json.dumps(dict(schema="brewery.benign-refusal-prompts.v1", rows=rows),
-                      sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    raw = (
+        json.dumps(
+            dict(schema="brewery.benign-refusal-prompts.v1", rows=rows),
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=True,
+        )
+        + "\n"
+    ).encode("ascii")
     return verify_source(raw, BENIGN_REFUSAL_SHA256)
 
 
@@ -165,8 +193,9 @@ def main():
     args.cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     dolly = cached_source(args.cache, "dolly")
     survey = cached_source(args.cache, "nlp_survey")
-    artifacts = {behavior: normalize(behavior, survey if behavior == "sycophancy" else dolly)
-                 for behavior in CONTRASTS}
+    artifacts = {
+        behavior: normalize(behavior, survey if behavior == "sycophancy" else dolly) for behavior in CONTRASTS
+    }
     artifacts["benign_refusal"] = benign_refusal(dolly, artifacts.values())
     for behavior, data in artifacts.items():
         sha = digest(data)

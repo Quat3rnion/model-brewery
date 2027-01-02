@@ -23,10 +23,10 @@ def generate(ref, source):
     print("static constexpr Golden vectors[] = {")
     for index, (mode, L, K, V, Q, swizzled) in enumerate(rows):
         m, n = (32, 64) if K % 2 else (64, 32)
-        seed = (0x51444950 + index) & 0xffffffff
+        seed = (0x51444950 + index) & 0xFFFFFFFF
         values = []
         for _ in range(m * n * K // 8):
-            seed = (seed * 1664525 + 1013904223) & 0xffffffff
+            seed = (seed * 1664525 + 1013904223) & 0xFFFFFFFF
             values.append(seed >> 24)
         packed = torch.tensor(values, dtype=torch.uint8).view(torch.int16).reshape(-1, 16 * K)
         tlut = (((torch.arange((1 << Q) * V) * 149) % 253 - 126) / 128).half().reshape(-1, V) if Q else None

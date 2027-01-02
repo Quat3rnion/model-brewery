@@ -23,7 +23,20 @@ function makeJob(kind: string, overrides: Partial<JobDetail> = {}): JobDetail {
 
 describe('job-prefill', () => {
   it('identifies cloneable job kinds', () => {
-    for (const kind of ['compare', 'trace', 'inspect', 'plan', 'convert', 'verify', 'evaluate', 'baseline', 'generate', 'benchmark', 'transfer', 'transfer_preview']) {
+    for (const kind of [
+      'compare',
+      'trace',
+      'inspect',
+      'plan',
+      'convert',
+      'verify',
+      'evaluate',
+      'baseline',
+      'generate',
+      'benchmark',
+      'transfer',
+      'transfer_preview',
+    ]) {
       expect(canCloneJob(kind)).toBe(true);
     }
     for (const kind of ['hf_download', 'weight_apply', 'heretic', 'cache_cleanup']) {
@@ -39,11 +52,20 @@ describe('job-prefill', () => {
   });
 
   it('prefills compare jobs with saved or typed prompts and GPU options', () => {
-    const saved = prefillFromJob(makeJob('compare', {
-      input_ids: ['gguf-a', 'gguf-b'],
-      prompt_id: 'p1',
-      options: { n: 32, threads: 8, think: true, raw: false, gpu_device: 'CUDA0', gpu_layers: 12 },
-    }));
+    const saved = prefillFromJob(
+      makeJob('compare', {
+        input_ids: ['gguf-a', 'gguf-b'],
+        prompt_id: 'p1',
+        options: {
+          n: 32,
+          threads: 8,
+          think: true,
+          raw: false,
+          gpu_device: 'CUDA0',
+          gpu_layers: 12,
+        },
+      }),
+    );
     expect(saved).toEqual({
       target: 'compare',
       host: 'worker-a',
@@ -62,11 +84,13 @@ describe('job-prefill', () => {
     });
     expect(prefillHash(saved!)).toBe('#/compare');
 
-    const typed = prefillFromJob(makeJob('compare', {
-      input_ids: ['gguf-a', 'gguf-b'],
-      prompt_text: 'Hello world',
-      options: { n: 16 },
-    }));
+    const typed = prefillFromJob(
+      makeJob('compare', {
+        input_ids: ['gguf-a', 'gguf-b'],
+        prompt_text: 'Hello world',
+        options: { n: 16 },
+      }),
+    );
     expect(typed).toMatchObject({
       target: 'compare',
       promptMode: 'text',
@@ -76,21 +100,31 @@ describe('job-prefill', () => {
   });
 
   it('prefills trace jobs including prompts, ranges, cap, patches and ablation', () => {
-    const trace = prefillFromJob(makeJob('trace', {
-      input_ids: ['gguf-a'],
-      options: {
-        prompts: ['Prompt A', 'Prompt B'],
-        layers: [0, 1, 2, 8],
-        roles: ['l_out', 'ffn_out', 'unknown_role'],
-        positions: [0, 1, 2],
-        top_k: 10,
-        byte_cap: 4 * (1 << 20),
-        full_dump: true,
-        intervention_artifact: { id: 'art-1', version: 3 },
-        activation_patches: [{ source_job_id: 'trace-0', source_prompt: 1, layer: 2, role: 'attn_out', positions: [0, 1] }],
-        interventions: [{ op: 'zero_expert', layer: 1, expert: 7, positions: [0, 2] }],
-      },
-    }));
+    const trace = prefillFromJob(
+      makeJob('trace', {
+        input_ids: ['gguf-a'],
+        options: {
+          prompts: ['Prompt A', 'Prompt B'],
+          layers: [0, 1, 2, 8],
+          roles: ['l_out', 'ffn_out', 'unknown_role'],
+          positions: [0, 1, 2],
+          top_k: 10,
+          byte_cap: 4 * (1 << 20),
+          full_dump: true,
+          intervention_artifact: { id: 'art-1', version: 3 },
+          activation_patches: [
+            {
+              source_job_id: 'trace-0',
+              source_prompt: 1,
+              layer: 2,
+              role: 'attn_out',
+              positions: [0, 1],
+            },
+          ],
+          interventions: [{ op: 'zero_expert', layer: 1, expert: 7, positions: [0, 2] }],
+        },
+      }),
+    );
     expect(trace).toEqual({
       target: 'trace',
       model: 'gguf-a',
@@ -114,12 +148,21 @@ describe('job-prefill', () => {
   });
 
   it('prefills convert diagnostic steps including pool auto-host and extras', () => {
-    const conv = prefillFromJob(makeJob('convert', {
-      host: 'worker-b',
-      requested_host: 'auto',
-      input_ids: ['source-a', 'vision-1'],
-      options: { profile: 'ht43', vision: 1, ht_backend: 'cpu', seed: 42, threads: 16, ht_beam: 8 },
-    }));
+    const conv = prefillFromJob(
+      makeJob('convert', {
+        host: 'worker-b',
+        requested_host: 'auto',
+        input_ids: ['source-a', 'vision-1'],
+        options: {
+          profile: 'ht43',
+          vision: 1,
+          ht_backend: 'cpu',
+          seed: 42,
+          threads: 16,
+          ht_beam: 8,
+        },
+      }),
+    );
     expect(conv).toEqual({
       target: 'convert',
       step: 'convert',
@@ -139,10 +182,12 @@ describe('job-prefill', () => {
     });
     expect(prefillHash(conv!)).toBe('#/convert');
 
-    const verify = prefillFromJob(makeJob('verify', {
-      input_ids: ['source-a', 'bundle-a'],
-      options: { decode_backend: 'hip' },
-    }));
+    const verify = prefillFromJob(
+      makeJob('verify', {
+        input_ids: ['source-a', 'bundle-a'],
+        options: { decode_backend: 'hip' },
+      }),
+    );
     expect(verify).toMatchObject({
       target: 'convert',
       step: 'verify',
@@ -153,9 +198,13 @@ describe('job-prefill', () => {
   });
 
   it('prefills evaluate, baseline, and generate jobs', () => {
-    expect(prefillFromJob(makeJob('evaluate', {
-      input_ids: ['bundle-a', 'ref-file'],
-    }))).toMatchObject({
+    expect(
+      prefillFromJob(
+        makeJob('evaluate', {
+          input_ids: ['bundle-a', 'ref-file'],
+        }),
+      ),
+    ).toMatchObject({
       target: 'evaluate',
       section: 'evaluate',
       bundle: 'bundle-a',
@@ -163,31 +212,43 @@ describe('job-prefill', () => {
       baseFile: 'ref-file',
     });
 
-    expect(prefillFromJob(makeJob('evaluate', {
-      input_ids: ['bundle-a'],
-      options: { baseline_source: 'ep-1' },
-    }))).toMatchObject({
+    expect(
+      prefillFromJob(
+        makeJob('evaluate', {
+          input_ids: ['bundle-a'],
+          options: { baseline_source: 'ep-1' },
+        }),
+      ),
+    ).toMatchObject({
       target: 'evaluate',
       section: 'evaluate',
       baseMode: 'source',
       source: 'ep-1',
     });
 
-    expect(prefillFromJob(makeJob('baseline', {
-      input_ids: [],
-      options: { baseline_source: 'ep-1' },
-    }))).toMatchObject({
+    expect(
+      prefillFromJob(
+        makeJob('baseline', {
+          input_ids: [],
+          options: { baseline_source: 'ep-1' },
+        }),
+      ),
+    ).toMatchObject({
       target: 'evaluate',
       section: 'baseline',
       baseMode: 'source',
       source: 'ep-1',
     });
 
-    expect(prefillFromJob(makeJob('generate', {
-      input_ids: ['bundle-a'],
-      prompt_text: 'Say hi',
-      options: { max_tokens: 64 },
-    }))).toMatchObject({
+    expect(
+      prefillFromJob(
+        makeJob('generate', {
+          input_ids: ['bundle-a'],
+          prompt_text: 'Say hi',
+          options: { max_tokens: 64 },
+        }),
+      ),
+    ).toMatchObject({
       target: 'evaluate',
       section: 'generate',
       bundle: 'bundle-a',
@@ -198,9 +259,11 @@ describe('job-prefill', () => {
   });
 
   it('prefills benchmark and transfer jobs and rejects unsupported kinds', () => {
-    const bench = prefillFromJob(makeJob('benchmark', {
-      options: { benchmark_target: 'ep-1', benchmarks: ['smoke', 'mmlu'] },
-    }));
+    const bench = prefillFromJob(
+      makeJob('benchmark', {
+        options: { benchmark_target: 'ep-1', benchmarks: ['smoke', 'mmlu'] },
+      }),
+    );
     expect(bench).toEqual({
       target: 'benchmarks',
       hostId: 'worker-a',
@@ -209,10 +272,12 @@ describe('job-prefill', () => {
     });
     expect(prefillHash(bench!)).toBe('#/benchmarks');
 
-    const tx = prefillFromJob(makeJob('transfer_preview', {
-      host: 'worker-b',
-      input_ids: ['gguf-a', 'source-a'],
-    }));
+    const tx = prefillFromJob(
+      makeJob('transfer_preview', {
+        host: 'worker-b',
+        input_ids: ['gguf-a', 'source-a'],
+      }),
+    );
     expect(tx).toEqual({
       target: 'transfers',
       dest: 'worker-b',
@@ -225,14 +290,32 @@ describe('job-prefill', () => {
 
   it('builds compatible quick actions per model kind and omits unavailable entries', () => {
     const base: Omit<Model, 'kind'> = { id: 'm1', host: 'worker-a', path: '/m', available: true };
-    expect(quickActionsForModel({ ...base, kind: 'gguf' }).map((a) => a.label)).toEqual(['Convert', 'Trace', 'Compare', 'Transfer']);
-    expect(quickActionsForModel({ ...base, kind: 'hf' }).map((a) => a.label)).toEqual(['Convert', 'Transfer']);
-    expect(quickActionsForModel({ ...base, kind: 'hgn' }).map((a) => a.label)).toEqual(['Convert', 'Trace', 'Evaluate', 'Transfer']);
-    expect(quickActionsForModel({ ...base, kind: 'ht43' }).map((a) => a.label)).toEqual(['Evaluate', 'Transfer']);
+    expect(quickActionsForModel({ ...base, kind: 'gguf' }).map((a) => a.label)).toEqual([
+      'Convert',
+      'Trace',
+      'Compare',
+      'Transfer',
+    ]);
+    expect(quickActionsForModel({ ...base, kind: 'hf' }).map((a) => a.label)).toEqual([
+      'Convert',
+      'Transfer',
+    ]);
+    expect(quickActionsForModel({ ...base, kind: 'hgn' }).map((a) => a.label)).toEqual([
+      'Convert',
+      'Trace',
+      'Evaluate',
+      'Transfer',
+    ]);
+    expect(quickActionsForModel({ ...base, kind: 'ht43' }).map((a) => a.label)).toEqual([
+      'Evaluate',
+      'Transfer',
+    ]);
     const sfActions = quickActionsForModel({ ...base, kind: 'safetensors' });
     expect(sfActions.map((a) => a.label)).toEqual(['Convert', 'Transfer']);
     expect(prefillHash(sfActions[0].prefill)).toBe('#/convert?format=gguf');
-    expect(quickActionsForModel({ ...base, kind: 'gguf', host: 'backend-hf' }).map((a) => a.label)).toEqual(['Convert', 'Trace', 'Compare']);
+    expect(
+      quickActionsForModel({ ...base, kind: 'gguf', host: 'backend-hf' }).map((a) => a.label),
+    ).toEqual(['Convert', 'Trace', 'Compare']);
     expect(quickActionsForModel({ ...base, kind: 'gguf', available: false })).toEqual([]);
   });
 

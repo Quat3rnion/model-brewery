@@ -27,10 +27,35 @@ const summary = {
 const detail = {
   ...summary,
   experiments: [
-    { spec: { kind: 'trace', layers: [6] }, artifact: { id: 'job-1', job_id: 'job-1', sha256: SHA, api_url: '/api/jobs/job-1', view_url: '#/jobs/job-1' }, metrics: [{ path: 'logit_diff', value: 2.5 }] },
-    { spec: { kind: 'patch' }, artifact: { id: 'art-2', sha256: SHA, api_url: '/api/x/art-2', view_url: 'javascript:alert(1)' }, metrics: [{ path: 'recovered', value: 0.8 }, { path: 'kl', value: 0.01 }] },
+    {
+      spec: { kind: 'trace', layers: [6] },
+      artifact: {
+        id: 'job-1',
+        job_id: 'job-1',
+        sha256: SHA,
+        api_url: '/api/jobs/job-1',
+        view_url: '#/jobs/job-1',
+      },
+      metrics: [{ path: 'logit_diff', value: 2.5 }],
+    },
+    {
+      spec: { kind: 'patch' },
+      artifact: {
+        id: 'art-2',
+        sha256: SHA,
+        api_url: '/api/x/art-2',
+        view_url: 'javascript:alert(1)',
+      },
+      metrics: [
+        { path: 'recovered', value: 0.8 },
+        { path: 'kl', value: 0.01 },
+      ],
+    },
   ],
-  verdict: { status: 'supported', reasoning: 'Patching layer 6 recovers 80% of the logit difference.' },
+  verdict: {
+    status: 'supported',
+    reasoning: 'Patching layer 6 recovers 80% of the logit difference.',
+  },
   provenance: { agent: { kind: 'builtin', id: 'session-9' }, tool_version: '0.9.0' },
   comparison: [
     { experiment: 1, path: 'logit_diff', original: 2.5, replay: 2.5 },
@@ -53,7 +78,10 @@ describe('findings routes', () => {
 
 describe('parseFindingSummaries', () => {
   it('accepts the list and rejects bad rows', () => {
-    const r = parseFindingSummaries([summary, { ...summary, id: 'fnd-1', version: 1, parent_id: null }]);
+    const r = parseFindingSummaries([
+      summary,
+      { ...summary, id: 'fnd-1', version: 1, parent_id: null },
+    ]);
     expect(r.ok && r.value.map((f) => f.id)).toEqual(['fnd-2', 'fnd-1']);
     expect(parseFindingSummaries([{ ...summary, state: 'other' }]).ok).toBe(false);
     expect(parseFindingSummaries([{ ...summary, model: null }]).ok).toBe(false);
@@ -62,9 +90,21 @@ describe('parseFindingSummaries', () => {
 });
 
 describe('versions', () => {
-  const row = (id: string, parent_id: string | null, replay_of: string | null = null) => ({ ...summary, id, parent_id, replay_of, state: 'ready' as const });
+  const row = (id: string, parent_id: string | null, replay_of: string | null = null) => ({
+    ...summary,
+    id,
+    parent_id,
+    replay_of,
+    state: 'ready' as const,
+  });
   // a1 -> a2 -> a3, a replay r1 of a2, and r2, the verdict on that replay.
-  const list = [row('r2', 'r1', 'a2'), row('r1', 'a2', 'a2'), row('a3', 'a2'), row('a2', 'a1'), row('a1', null)];
+  const list = [
+    row('r2', 'r1', 'a2'),
+    row('r1', 'a2', 'a2'),
+    row('a3', 'a2'),
+    row('a2', 'a1'),
+    row('a1', null),
+  ];
   it('follows the versions to the newest one and does not count a replay', () => {
     expect(newestVersion(list, 'a1')?.id).toBe('a3');
     expect(newestVersion(list, 'a2')?.id).toBe('a3');
@@ -91,15 +131,32 @@ describe('parseFinding', () => {
     expect(r.value.comparison).toHaveLength(2);
   });
   it('accepts a running finding without verdict or comparison, and a failed one with an error', () => {
-    const running = parseFinding({ ...summary, state: 'running', experiments: [], verdict: null, provenance: detail.provenance });
+    const running = parseFinding({
+      ...summary,
+      state: 'running',
+      experiments: [],
+      verdict: null,
+      provenance: detail.provenance,
+    });
     expect(running.ok && running.value.verdict).toBeNull();
     expect(running.ok && running.value.comparison).toEqual([]);
-    const failed = parseFinding({ ...summary, state: 'failed', experiments: [], error: 'trace job failed', provenance: detail.provenance });
+    const failed = parseFinding({
+      ...summary,
+      state: 'failed',
+      experiments: [],
+      error: 'trace job failed',
+      provenance: detail.provenance,
+    });
     expect(failed.ok && failed.value.error).toBe('trace job failed');
   });
   it('rejects bad verdicts and metrics', () => {
     expect(parseFinding({ ...detail, verdict: { status: 'maybe', reasoning: '' } }).ok).toBe(false);
-    expect(parseFinding({ ...detail, experiments: [{ ...detail.experiments[0], metrics: [{ path: 'x', value: 'big' }] }] }).ok).toBe(false);
+    expect(
+      parseFinding({
+        ...detail,
+        experiments: [{ ...detail.experiments[0], metrics: [{ path: 'x', value: 'big' }] }],
+      }).ok,
+    ).toBe(false);
   });
 });
 
@@ -129,6 +186,8 @@ describe('compareRows', () => {
     expect(rows[0].delta).toBe(0);
   });
   it('keeps an unknown experiment index visible', () => {
-    expect(compareRows([{ experiment: 9, path: 'p', original: 1, replay: 1 }], [])[0].experiment).toBe('9');
+    expect(
+      compareRows([{ experiment: 9, path: 'p', original: 1, replay: 1 }], [])[0].experiment,
+    ).toBe('9');
   });
 });

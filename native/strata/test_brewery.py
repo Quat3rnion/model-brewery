@@ -19,14 +19,19 @@ import writer as w
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE / "layout"
-ENGINE = (Path(os.environ["BREWERY_ENGINE"]) if os.environ.get("BREWERY_ENGINE")
-          else HERE.parent.parent / "target/release/brewery-engine")
+ENGINE = (
+    Path(os.environ["BREWERY_ENGINE"])
+    if os.environ.get("BREWERY_ENGINE")
+    else HERE.parent.parent / "target/release/brewery-engine"
+)
 
 
 class Headers:
     def __init__(self):
         self.config = json.loads((w.EVIDENCE / "edited.config.json").read_bytes())
-        self.index = json.loads((w.EVIDENCE / "edited.model.safetensors.index.json").read_bytes())["weight_map"]
+        self.index = json.loads((w.EVIDENCE / "edited.model.safetensors.index.json").read_bytes())[
+            "weight_map"
+        ]
 
     @lru_cache
     def header(self, shard):
@@ -75,7 +80,7 @@ def run():
                 h.update(data)
             else:
                 for i in range(0, size, len(zeros)):
-                    h.update(zeros[:min(size - i, len(zeros))])
+                    h.update(zeros[: min(size - i, len(zeros))])
             table[sid] = w.ENTRY.pack(at, size, h.digest(), sid, int(sid in (1, 2, 4)), 0)
             at += size
         with path.open("wb") as f:
@@ -88,20 +93,31 @@ def run():
 
         def engine(kind, options):
             st = path.stat()
-            source = {"kind": "strata", "host": "fixture", "path": str(path),
-                      "strata_source_stamp": {"dev": st.st_dev, "ino": st.st_ino, "bytes": st.st_size,
-                                              "mtime": divmod(st.st_mtime_ns, 10**9),
-                                              "ctime": divmod(st.st_ctime_ns, 10**9)}}
+            source = {
+                "kind": "strata",
+                "host": "fixture",
+                "path": str(path),
+                "strata_source_stamp": {
+                    "dev": st.st_dev,
+                    "ino": st.st_ino,
+                    "bytes": st.st_size,
+                    "mtime": divmod(st.st_mtime_ns, 10**9),
+                    "ctime": divmod(st.st_ctime_ns, 10**9),
+                },
+            }
             request = dict(kind=kind, inputs=[source], options=options)
-            return subprocess.run([ENGINE], cwd=root, input=json.dumps(request),
-                                  text=True, capture_output=True, timeout=150)
+            return subprocess.run(
+                [ENGINE], cwd=root, input=json.dumps(request), text=True, capture_output=True, timeout=150
+            )
 
         with path.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
         checked = engine("strata_verify", {"expected_sha256": digest})
         assert checked.returncode == 0, checked.stderr
         result = json.loads(checked.stdout)
-        assert result["coverage"] == "structural_only" and result["verified_sections"] == list(range(6)), result
+        assert result["coverage"] == "structural_only" and result["verified_sections"] == list(range(6)), (
+            result
+        )
         assert result["expected_sha256_matched"] and result["sha256"] == digest, result
         assert not result["release_qualified"] and result["runtime_status"] == "unmeasured", result
         print(json.dumps(result, sort_keys=True), flush=True)

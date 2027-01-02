@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run one local sm_120 workbench qualification stage against persistent state."""
+
 import argparse
 from contextlib import contextmanager
 import fcntl
@@ -77,35 +78,51 @@ def sha(path):
 
 def private(path, directory=False):
     meta = path.lstat()
-    need(path.resolve() == path and meta.st_uid == os.getuid() and not meta.st_mode & 0o077
-         and (stat.S_ISDIR(meta.st_mode) if directory else stat.S_ISREG(meta.st_mode)),
-         f"expected a private canonical {'directory' if directory else 'file'}: {path}")
+    need(
+        path.resolve() == path
+        and meta.st_uid == os.getuid()
+        and not meta.st_mode & 0o077
+        and (stat.S_ISDIR(meta.st_mode) if directory else stat.S_ISREG(meta.st_mode)),
+        f"expected a private canonical {'directory' if directory else 'file'}: {path}",
+    )
 
 
 def publication():
     private(ROOT, True)
-    need(SOURCE.is_dir() and PUBLICATION.is_file(), "waiting for atomic upstream source publication and receipt")
+    need(
+        SOURCE.is_dir() and PUBLICATION.is_file(),
+        "waiting for atomic upstream source publication and receipt",
+    )
     private(PUBLICATION.parent, True)
     private(PUBLICATION)
     need(SOURCE.resolve() == SOURCE, "published source is aliased")
     need(PUBLICATION.stat().st_size <= 128 * 1024, "source receipt is too large")
     receipt = json.loads(PUBLICATION.read_bytes())
-    need(receipt["schema"] == "model-brewery.source-publication.v1"
-         and receipt["repo_id"] == CHECKPOINT and receipt["revision"] == REVISION
-         and receipt["model_dir"] == str(SOURCE) and receipt["shard_count"] == 131
-         and receipt["weight_bytes"] == 360_000_192_888, "source receipt is not for the pinned revision")
+    need(
+        receipt["schema"] == "model-brewery.source-publication.v1"
+        and receipt["repo_id"] == CHECKPOINT
+        and receipt["revision"] == REVISION
+        and receipt["model_dir"] == str(SOURCE)
+        and receipt["shard_count"] == 131
+        and receipt["weight_bytes"] == 360_000_192_888,
+        "source receipt is not for the pinned revision",
+    )
     pins = identity_shards(Path(__file__).with_name("release_check_shards.sha256"))
     files = receipt["files"]
-    need(set(files) == set(pins) | METADATA.keys() == {p.name for p in SOURCE.iterdir()},
-         "published source inventory differs from pins")
+    need(
+        set(files) == set(pins) | METADATA.keys() == {p.name for p in SOURCE.iterdir()},
+        "published source inventory differs from pins",
+    )
     tree = hashlib.sha256()
     for name, meta in sorted(files.items()):
         child = SOURCE / name
         st = child.lstat()
         need(stat.S_ISREG(st.st_mode) and st.st_size == meta["size"], f"invalid published file: {name}")
         size, digest = meta["size"], meta["sha256"]
-        need((size, digest) == METADATA[name] if name in METADATA else digest == pins[name],
-             f"upstream digest mismatch: {name}")
+        need(
+            (size, digest) == METADATA[name] if name in METADATA else digest == pins[name],
+            f"upstream digest mismatch: {name}",
+        )
         tree.update(f"{name}\0{size}\0{digest}\n".encode())
     need(tree.hexdigest() == BUNDLE_SHA, "wrong published source tree digest")
     # The engine hashes the real source on each job and checks SOURCE_SHA
@@ -116,30 +133,45 @@ def available(required, *, gpu):
     need(shutil.disk_usage(RUN).free >= required, f"need {required} free bytes on {RUN}")
     if not gpu:
         return
-    ram = next(line.split()[1] for line in Path("/proc/meminfo").read_text().splitlines()
-               if line.startswith("MemAvailable:"))
+    ram = next(
+        line.split()[1]
+        for line in Path("/proc/meminfo").read_text().splitlines()
+        if line.startswith("MemAvailable:")
+    )
     need(int(ram) * 1024 >= 16 * GIB, f"need >=16 GiB MemAvailable; have {ram} KiB")
     query = ["/usr/bin/nvidia-smi", "-i", GPU]
-    line = subprocess.check_output(query + ["--query-gpu=uuid,compute_cap,memory.free",
-                                           "--format=csv,noheader,nounits"], text=True, timeout=10)
+    line = subprocess.check_output(
+        query + ["--query-gpu=uuid,compute_cap,memory.free", "--format=csv,noheader,nounits"],
+        text=True,
+        timeout=10,
+    )
     uuid, capability, mib = (field.strip() for field in line.strip().split(","))
-    need(uuid == GPU and capability == "12.0" and int(mib) >= 12 * 1024,
-         f"need pinned sm_120 and >=12 GiB VRAM free; got {line.strip()}")
-    active = subprocess.check_output(query + ["--query-compute-apps=pid", "--format=csv,noheader"],
-                                     text=True, timeout=10)
+    need(
+        uuid == GPU and capability == "12.0" and int(mib) >= 12 * 1024,
+        f"need pinned sm_120 and >=12 GiB VRAM free; got {line.strip()}",
+    )
+    active = subprocess.check_output(
+        query + ["--query-compute-apps=pid", "--format=csv,noheader"], text=True, timeout=10
+    )
     need(not active.strip(), "selected GPU already has a compute process")
 
 
 def admitted(argv):
     """Private engine launcher. Exec the converter with its own real PID."""
     pid_file, exe, kind, *args = argv
-    need(kind == "convert" and Path(pid_file).name == "admitted-pid"
-         and Path(pid_file).resolve().is_relative_to(RUN / "worker/jobs")
-         and exe == str(RUN / "bin/bf16-to-hgn"), "invalid native admission request")
-    need(os.environ.get("CUDA_VISIBLE_DEVICES") == GPU
-         and os.environ.get("CUDA_INJECTION64_PATH") == str(RUN / "bin/encoder_activity.so")
-         and os.environ.get("BREWERY_CUPTI_CAPTURE") == str(Path(pid_file).with_name("encoder-activity.json")),
-         "workbench did not arm the pinned CUPTI capture and exact GPU selection")
+    need(
+        kind == "convert"
+        and Path(pid_file).name == "admitted-pid"
+        and Path(pid_file).resolve().is_relative_to(RUN / "worker/jobs")
+        and exe == str(RUN / "bin/bf16-to-hgn"),
+        "invalid native admission request",
+    )
+    need(
+        os.environ.get("CUDA_VISIBLE_DEVICES") == GPU
+        and os.environ.get("CUDA_INJECTION64_PATH") == str(RUN / "bin/encoder_activity.so")
+        and os.environ.get("BREWERY_CUPTI_CAPTURE") == str(Path(pid_file).with_name("encoder-activity.json")),
+        "workbench did not arm the pinned CUPTI capture and exact GPU selection",
+    )
     publication()
     available(int(os.environ["BREWERY_SM120_REQUIRED_DISK"]), gpu=True)
     need(sha(Path(exe)) == CONVERTER_SHA, "pinned converter changed")
@@ -150,13 +182,17 @@ def admitted(argv):
 
 
 def install(run, bins, converter, collector):
-    need(sha(converter) == CONVERTER_SHA and sha(collector) == COLLECTOR_SHA,
-         "conversion tools do not match the pinned CUDA build")
+    need(
+        sha(converter) == CONVERTER_SHA and sha(collector) == COLLECTOR_SHA,
+        "conversion tools do not match the pinned CUDA build",
+    )
     need(os.access(RESOURCE_QUEUE, os.X_OK), "shared resource-queue executable is unavailable")
     for dest in (run, run / "bin", run / "exports", run / "artifacts", run / "worker"):
         dest.mkdir(mode=0o700, exist_ok=True)
         private(dest, True)
-    tools = {name: bins / name for name in ("brewery", "brewery-worker", "brewery-dispatch", "brewery-engine")}
+    tools = {
+        name: bins / name for name in ("brewery", "brewery-worker", "brewery-dispatch", "brewery-engine")
+    }
     for name, path in {**tools, "bf16-to-hgn": converter, "encoder_activity.so": collector}.items():
         dest = run / "bin" / name
         if dest.exists():
@@ -178,33 +214,68 @@ def install(run, bins, converter, collector):
     write(run / "bin/admission.sha256", "".join(digests).encode())
     script = run / "bin/local_sm120.py"
     import shlex
+
     word = shlex.quote
-    write(launcher, (
-        "#!/bin/sh\n"
-        f'(cd {word(str(run / "bin"))} && sha256sum --check --quiet admission.sha256) || exit 1\n'
-        f'exec {word(RESOURCE_QUEUE)} run --resource gpu --flock gpu --holder brewery-local-sm120 '
-        f'--wait 300 --max-hold {HOLD} -- '
-        f'/usr/bin/python3 -B {word(str(script))} _admitted "$@"\n'
-    ).encode())
+    write(
+        launcher,
+        (
+            "#!/bin/sh\n"
+            f"(cd {word(str(run / 'bin'))} && sha256sum --check --quiet admission.sha256) || exit 1\n"
+            f"exec {word(RESOURCE_QUEUE)} run --resource gpu --flock gpu --holder brewery-local-sm120 "
+            f"--wait 300 --max-hold {HOLD} -- "
+            f'/usr/bin/python3 -B {word(str(script))} _admitted "$@"\n'
+        ).encode(),
+    )
     launcher.chmod(0o700)
     worker = run / "worker.json"
-    save(worker, {
-        "root": str(run / "worker"), "source_roots": [str(SOURCE)],
-        "pinned_publication": {"source": str(SOURCE), "receipt": str(PUBLICATION),
-                               "repo_id": CHECKPOINT, "revision": REVISION,
-                               "bundle_sha256": BUNDLE_SHA},
-        "engine": str(run / "bin/brewery-engine"),
-        "engine_env": {"BREWERY_CONVERTER": str(run / "bin/bf16-to-hgn"),
-                       "BREWERY_CUPTI_COLLECTOR": str(run / "bin/encoder_activity.so"),
-                       "BREWERY_CUDA_GPU_UUID": GPU, "CUDA_DISABLE_PTX_JIT": "1",
-                       "BREWERY_EXPECTED_SOURCE_SHA256": SOURCE_SHA,
-                       "BREWERY_CONVERTER_ADMISSION": str(launcher)},
-    })
-    save(run / "dispatch.json", {"hosts": {HOST: {
-        "local": True, "worker": str(run / "bin/brewery-worker"), "config": str(worker),
-        "capabilities": {kind: False for kind in ("compare", "generate", "evaluate", "baseline",
-                                                  "benchmark", "transfer", "transfer_preview", "cache_cleanup")},
-    }}})
+    save(
+        worker,
+        {
+            "root": str(run / "worker"),
+            "source_roots": [str(SOURCE)],
+            "pinned_publication": {
+                "source": str(SOURCE),
+                "receipt": str(PUBLICATION),
+                "repo_id": CHECKPOINT,
+                "revision": REVISION,
+                "bundle_sha256": BUNDLE_SHA,
+            },
+            "engine": str(run / "bin/brewery-engine"),
+            "engine_env": {
+                "BREWERY_CONVERTER": str(run / "bin/bf16-to-hgn"),
+                "BREWERY_CUPTI_COLLECTOR": str(run / "bin/encoder_activity.so"),
+                "BREWERY_CUDA_GPU_UUID": GPU,
+                "CUDA_DISABLE_PTX_JIT": "1",
+                "BREWERY_EXPECTED_SOURCE_SHA256": SOURCE_SHA,
+                "BREWERY_CONVERTER_ADMISSION": str(launcher),
+            },
+        },
+    )
+    save(
+        run / "dispatch.json",
+        {
+            "hosts": {
+                HOST: {
+                    "local": True,
+                    "worker": str(run / "bin/brewery-worker"),
+                    "config": str(worker),
+                    "capabilities": {
+                        kind: False
+                        for kind in (
+                            "compare",
+                            "generate",
+                            "evaluate",
+                            "baseline",
+                            "benchmark",
+                            "transfer",
+                            "transfer_preview",
+                            "cache_cleanup",
+                        )
+                    },
+                }
+            }
+        },
+    )
     print(f"Installed private local worker under {run}")
 
 
@@ -218,8 +289,11 @@ def request(url, path, body=None):
 
 
 def reconcile(intent, records):
-    matches = [r["id"] for r in records if r["id"] not in intent["before"]
-               and all(r.get(k) == v for k, v in intent["body"].items())]
+    matches = [
+        r["id"]
+        for r in records
+        if r["id"] not in intent["before"] and all(r.get(k) == v for k, v in intent["body"].items())
+    ]
     need(len(matches) == 1, "unresolved POST outcome; inspect controller state; not resubmitted")
     return matches[0]
 
@@ -257,10 +331,16 @@ def controller(run, required, *, startup_timeout=10):
     bin_dir = run / "bin"
     cfg = run / "dispatch.json"
     log = run / "controller.log"
-    env = {**os.environ, "BREWERY_DATA": str(run / "controller"), "BREWERY_LISTEN": "127.0.0.1:0",
-           "BREWERY_DISPATCH": str(bin_dir / "brewery-dispatch"), "BREWERY_DISPATCH_CONFIG": str(cfg),
-           "BREWERY_DISPATCH_TIMEOUT_SECS": "21600", "BREWERY_POLL_MS": "500",
-           "BREWERY_SM120_REQUIRED_DISK": str(required)}
+    env = {
+        **os.environ,
+        "BREWERY_DATA": str(run / "controller"),
+        "BREWERY_LISTEN": "127.0.0.1:0",
+        "BREWERY_DISPATCH": str(bin_dir / "brewery-dispatch"),
+        "BREWERY_DISPATCH_CONFIG": str(cfg),
+        "BREWERY_DISPATCH_TIMEOUT_SECS": "21600",
+        "BREWERY_POLL_MS": "500",
+        "BREWERY_SM120_REQUIRED_DISK": str(required),
+    }
     with log.open("a+") as stream:
         start = stream.tell()
         proc = subprocess.Popen([bin_dir / "brewery"], env=env, stdout=stream, stderr=stream)
@@ -269,8 +349,11 @@ def controller(run, required, *, startup_timeout=10):
             while time.monotonic() < until and proc.poll() is None:
                 with log.open() as reader:
                     reader.seek(start)
-                    lines = [s.rsplit(" ", 1)[1] for s in reader.read().splitlines()
-                             if s.startswith("brewery listening on http://127.0.0.1:")]
+                    lines = [
+                        s.rsplit(" ", 1)[1]
+                        for s in reader.read().splitlines()
+                        if s.startswith("brewery listening on http://127.0.0.1:")
+                    ]
                 if lines:
                     yield lines[-1]
                     return
@@ -287,9 +370,18 @@ def controller(run, required, *, startup_timeout=10):
 
 
 def record_job(url, run, label, kind, inputs, options, *, seconds=HOLD + 8 * 3600):
-    ident = submit(url, run, label, "jobs", {
-        "kind": kind, "host": HOST, "input_ids": inputs, "options": options,
-    })
+    ident = submit(
+        url,
+        run,
+        label,
+        "jobs",
+        {
+            "kind": kind,
+            "host": HOST,
+            "input_ids": inputs,
+            "options": options,
+        },
+    )
     print(f"{label}: {ident}", flush=True)
     until = time.monotonic() + seconds
     detail = f"jobs/{ident}"
@@ -340,7 +432,9 @@ def record_job(url, run, label, kind, inputs, options, *, seconds=HOLD + 8 * 360
                 else:
                     print(f"Cancel pending for {ident}; reopen the same run with cancel", file=sys.stderr)
         except (OSError, ValueError, HTTPException):
-            print(f"Contact lost; restart same run and reconcile {ident} (do not reissue POST)", file=sys.stderr)
+            print(
+                f"Contact lost; restart same run and reconcile {ident} (do not reissue POST)", file=sys.stderr
+            )
         raise
 
 
@@ -358,11 +452,15 @@ def required_space(run):
     for candidate in ("v2", "ht43"):
         plan = saved_job(run, f"{candidate}-plan")
         disk = plan["result"]["disk_preflight"]
-        need(plan["kind"] == "plan" and plan["options"] == options(candidate, "plan")
-             and plan["result"]["source_sha256"] == SOURCE_SHA
-             and disk["fits"] is True and disk["payload_bytes"] == PAYLOAD[candidate]
-             and disk["required_bytes"] >= PAYLOAD[candidate],
-             f"{candidate} plan did not establish disk capacity")
+        need(
+            plan["kind"] == "plan"
+            and plan["options"] == options(candidate, "plan")
+            and plan["result"]["source_sha256"] == SOURCE_SHA
+            and disk["fits"] is True
+            and disk["payload_bytes"] == PAYLOAD[candidate]
+            and disk["required_bytes"] >= PAYLOAD[candidate],
+            f"{candidate} plan did not establish disk capacity",
+        )
         completed = (run / f"{candidate}-convert.json").exists()
         if completed:
             journal = json.loads((run / f"{candidate}-convert.json").read_bytes())
@@ -397,7 +495,10 @@ def evidence(run, job, source):
                 (Path(native["executable"]), CONVERTER_SHA),
                 (Path(result["encoder_activity"]["collector"]), COLLECTOR_SHA),
             ]:
-                need(path.parent == run / "bin" and sha(path) == digest, "CUDA evidence executable pin mismatch")
+                need(
+                    path.parent == run / "bin" and sha(path) == digest,
+                    "CUDA evidence executable pin mismatch",
+                )
                 write(dest / path.name, path.read_bytes())
         index = source / "model.safetensors.index.json"
         write(dest / index.name, index.read_bytes())
@@ -415,14 +516,24 @@ def evidence(run, job, source):
 
 
 def stage(url, run, source, action, *, seconds=HOLD + 8 * 3600):
-    src = submit(url, run, "source", "models", {
-        "name": "Pinned BF16 source", "kind": "hf", "host": HOST, "path": str(source),
-    })
+    src = submit(
+        url,
+        run,
+        "source",
+        "models",
+        {
+            "name": "Pinned BF16 source",
+            "kind": "hf",
+            "host": HOST,
+            "path": str(source),
+        },
+    )
     if action == "preflight":
         for profile in ("v2", "ht43"):
             for kind in ("inspect", "plan"):
-                job = record_job(url, run, f"{profile}-{kind}", kind, [src], options(profile, kind),
-                                 seconds=seconds)
+                job = record_job(
+                    url, run, f"{profile}-{kind}", kind, [src], options(profile, kind), seconds=seconds
+                )
                 print(profile, kind, job["result"]["disk_preflight"], flush=True)
         return
     profile, kind = action.split("-")
@@ -431,17 +542,30 @@ def stage(url, run, source, action, *, seconds=HOLD + 8 * 3600):
     else:
         converted = saved_job(run, f"{profile}-convert")
         artifact = converted["result"]["artifact"]
-        need(Path(artifact["path"]) == run / "worker/jobs" / converted["id"] / "work/converted",
-             "converted bundle is not an output of this worker job")
-        dest = submit(url, run, f"{profile}-artifact", "models", {
-            "name": f"Local {profile} output", "kind": "hgn", "host": HOST, "path": artifact["path"],
-        })
+        need(
+            Path(artifact["path"]) == run / "worker/jobs" / converted["id"] / "work/converted",
+            "converted bundle is not an output of this worker job",
+        )
+        dest = submit(
+            url,
+            run,
+            f"{profile}-artifact",
+            "models",
+            {
+                "name": f"Local {profile} output",
+                "kind": "hgn",
+                "host": HOST,
+                "path": artifact["path"],
+            },
+        )
         job = record_job(url, run, action, kind, [src, dest], {"decode_backend": "cpu"}, seconds=seconds)
         need(job["result"]["file_verification"]["status"] == "passed", "file verification did not pass")
     evidence(run, job, source)
     if kind == "convert":
-        need(job["result"].get("encoder_activity", {}).get("status") == "observed",
-             "output preserved, but no matching GPU encoder activity was observed")
+        need(
+            job["result"].get("encoder_activity", {}).get("status") == "observed",
+            "output preserved, but no matching GPU encoder activity was observed",
+        )
 
 
 def main():
@@ -449,8 +573,20 @@ def main():
         admitted(sys.argv[2:])
         return
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("install", "check", "preflight", "v2-convert", "v2-verify",
-                                         "ht43-convert", "ht43-verify", "cancel", "all"))
+    parser.add_argument(
+        "stage",
+        choices=(
+            "install",
+            "check",
+            "preflight",
+            "v2-convert",
+            "v2-verify",
+            "ht43-convert",
+            "ht43-verify",
+            "cancel",
+            "all",
+        ),
+    )
     parser.add_argument("--bin-dir", type=Path)
     parser.add_argument("--converter", type=Path)
     parser.add_argument("--collector", type=Path)
@@ -459,7 +595,10 @@ def main():
     need(os.path.ismount(ROOT.parent), "approved /mnt/games disk is not mounted")
     private(ROOT, True)
     if args.stage == "install":
-        need(all((args.bin_dir, args.converter, args.collector)), "install needs --bin-dir, --converter and --collector")
+        need(
+            all((args.bin_dir, args.converter, args.collector)),
+            "install needs --bin-dir, --converter and --collector",
+        )
         install(RUN, args.bin_dir, args.converter, args.collector)
         return
     need(0 <= args.wait_publication <= 86400, "publication wait must be between 0 and 86400 seconds")
@@ -473,8 +612,11 @@ def main():
             while time.monotonic() < end and not PUBLICATION.is_file():
                 time.sleep(min(30, max(0, end - time.monotonic())))
             publication()
-            need(sha(RUN / "bin/bf16-to-hgn") == CONVERTER_SHA
-                 and sha(RUN / "bin/encoder_activity.so") == COLLECTOR_SHA, "tool pins do not match")
+            need(
+                sha(RUN / "bin/bf16-to-hgn") == CONVERTER_SHA
+                and sha(RUN / "bin/encoder_activity.so") == COLLECTOR_SHA,
+                "tool pins do not match",
+            )
         if args.stage == "check":
             available(16 * GIB, gpu=True)
             print("Source publication and provisional resource checks passed; run preflight next.")

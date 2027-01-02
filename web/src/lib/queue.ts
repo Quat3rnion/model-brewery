@@ -5,17 +5,27 @@ import type { JobSummary } from './types';
 
 export const GROUPS = ['all', 'active', 'failed', 'ended'] as const;
 export type Group = (typeof GROUPS)[number];
-export interface JobFilter { show: Group; kind: string; host: string; q: string }
+export interface JobFilter {
+  show: Group;
+  kind: string;
+  host: string;
+  q: string;
+}
 
 /** Failed for the operator: the job ended without a result and nobody asked for that. */
-export const hasFailed = (job: JobSummary) => ['failed', 'interrupted', 'missing'].includes(job.state);
+export const hasFailed = (job: JobSummary) =>
+  ['failed', 'interrupted', 'missing'].includes(job.state);
 
 export function inGroup(job: JobSummary, group: Group): boolean {
   switch (group) {
-    case 'active': return isActive(job.state);
-    case 'ended': return !isActive(job.state);
-    case 'failed': return hasFailed(job);
-    default: return true;
+    case 'active':
+      return isActive(job.state);
+    case 'ended':
+      return !isActive(job.state);
+    case 'failed':
+      return hasFailed(job);
+    default:
+      return true;
   }
 }
 
@@ -23,9 +33,13 @@ export function inGroup(job: JobSummary, group: Group): boolean {
 export function queueOrder(jobs: readonly JobSummary[]): JobSummary[] {
   const rank = (job: JobSummary) => (!isActive(job.state) ? 2 : job.state === 'queued' ? 1 : 0);
   const ended = (job: JobSummary) => toMillis(endedAt(job) ?? job.created_at) || 0;
-  return jobs.map((job, i) => ({ job, i }))
-    .sort((a, b) => rank(a.job) - rank(b.job)
-      || (rank(a.job) === 2 ? ended(b.job) - ended(a.job) || b.i - a.i : a.i - b.i))
+  return jobs
+    .map((job, i) => ({ job, i }))
+    .sort(
+      (a, b) =>
+        rank(a.job) - rank(b.job) ||
+        (rank(a.job) === 2 ? ended(b.job) - ended(a.job) || b.i - a.i : a.i - b.i),
+    )
     .map(({ job }) => job);
 }
 
@@ -38,13 +52,18 @@ export function placeText(place: number | undefined): string {
   if (place === undefined) return 'Waiting in the queue';
   if (place === 1) return 'Next in the queue';
   const tens = place % 100;
-  const suffix = tens >= 11 && tens <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][place % 10] ?? 'th';
+  const suffix = tens >= 11 && tens <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][place % 10] ?? 'th');
   return `${place}${suffix} in the queue`;
 }
 
 export function readFilter(params: URLSearchParams): JobFilter {
   const show = params.get('show') as Group;
-  return { show: GROUPS.includes(show) ? show : 'all', kind: params.get('kind') ?? '', host: params.get('host') ?? '', q: params.get('q') ?? '' };
+  return {
+    show: GROUPS.includes(show) ? show : 'all',
+    kind: params.get('kind') ?? '',
+    host: params.get('host') ?? '',
+    q: params.get('q') ?? '',
+  };
 }
 
 export function filterHash({ show, kind, host, q }: JobFilter): string {
@@ -57,12 +76,20 @@ export function filterHash({ show, kind, host, q }: JobFilter): string {
 }
 
 /** Kind, host and text. The text matches names, the ID, the host and the error. `text` gives the input names. */
-export function matchesFilter(job: JobSummary, filter: JobFilter, text: (job: JobSummary) => string): boolean {
+export function matchesFilter(
+  job: JobSummary,
+  filter: JobFilter,
+  text: (job: JobSummary) => string,
+): boolean {
   if (filter.kind && job.kind !== filter.kind) return false;
   if (filter.host && job.host !== filter.host) return false;
   const tokens = normalize(filter.q).split(/\s+/).filter(Boolean);
   if (!tokens.length) return true;
-  const all = normalize([kindTitle(job.kind), job.kind, job.id, job.host, job.error, text(job)].filter(Boolean).join(' '));
+  const all = normalize(
+    [kindTitle(job.kind), job.kind, job.id, job.host, job.error, text(job)]
+      .filter(Boolean)
+      .join(' '),
+  );
   return tokens.every((token) => all.includes(token));
 }
 

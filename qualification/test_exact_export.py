@@ -26,9 +26,20 @@ class ExactExport(unittest.TestCase):
         self.dest = self.root / "export.gguf"
 
     def invoke(self, pin=None, target="gguf"):
-        return subprocess.run([sys.executable, CLI, "--encoded-sha256", pin or self.pin,
-                               "--to", target, self.source, self.dest],
-                              capture_output=True, text=True)
+        return subprocess.run(
+            [
+                sys.executable,
+                CLI,
+                "--encoded-sha256",
+                pin or self.pin,
+                "--to",
+                target,
+                self.source,
+                self.dest,
+            ],
+            capture_output=True,
+            text=True,
+        )
 
     def test_export_from_pinned_encoding_without_requantizing(self):
         p = self.invoke()

@@ -50,7 +50,10 @@ export class Brewery {
   /** Each job that this page knows. Use it for a lookup by ID, not for a list: it has gaps. */
   jobs = $derived(mergeJobs(this.recent, this.#older));
   /** The controller has ended jobs that are not in the snapshot. */
-  hasOlder = $derived((this.state?.ended_jobs_total ?? 0) > (this.state?.jobs ?? []).filter((job) => !isActive(job.state)).length);
+  hasOlder = $derived(
+    (this.state?.ended_jobs_total ?? 0) >
+      (this.state?.jobs ?? []).filter((job) => !isActive(job.state)).length,
+  );
   /** Job IDs that the controller does not have. */
   missing = $state.raw<ReadonlySet<string>>(new Set());
   /** The last error of a lookup, for each job ID. */
@@ -94,7 +97,9 @@ export class Brewery {
     this.#poll.start();
   }
 
-  refresh(): Promise<void> { return this.#poll.refresh(); }
+  refresh(): Promise<void> {
+    return this.#poll.refresh();
+  }
 
   #stale(error: string) {
     this.connection = this.state ? 'retrying' : 'connecting';
@@ -117,22 +122,34 @@ export class Brewery {
       if (active && active.state === state && !replace) return active.read;
       const failure = this.#failed.get(id);
       if (failure && !force && Date.now() < failure.until) return Promise.reject(failure.error);
-      const read = api.job(id, AbortSignal.timeout(JOB_TIMEOUT_MS)).then((detail) => {
-        // A request that started after a state change replaces this one.
-        if (this.#reads.get(id)?.read === read) {
-          this.#failed.delete(id);
-          this.#store(id, detail);
-        }
-        return detail;
-      }, (error) => {
-        if (this.#reads.get(id)?.read === read) {
-          const count = (failure?.count ?? 0) + 1;
-          this.#failed.set(id, { error, count, until: Date.now() + (count === 1 ? 0 : Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** (count - 1))) });
-        }
-        throw error;
-      }).finally(() => {
-        if (this.#reads.get(id)?.read === read) this.#reads.delete(id);
-      });
+      const read = api
+        .job(id, AbortSignal.timeout(JOB_TIMEOUT_MS))
+        .then(
+          (detail) => {
+            // A request that started after a state change replaces this one.
+            if (this.#reads.get(id)?.read === read) {
+              this.#failed.delete(id);
+              this.#store(id, detail);
+            }
+            return detail;
+          },
+          (error) => {
+            if (this.#reads.get(id)?.read === read) {
+              const count = (failure?.count ?? 0) + 1;
+              this.#failed.set(id, {
+                error,
+                count,
+                until:
+                  Date.now() +
+                  (count === 1 ? 0 : Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** (count - 1))),
+              });
+            }
+            throw error;
+          },
+        )
+        .finally(() => {
+          if (this.#reads.get(id)?.read === read) this.#reads.delete(id);
+        });
       this.#reads.set(id, { state, read });
       return read;
     });
@@ -217,7 +234,8 @@ export class Brewery {
     untrack(() => {
       for (const id of ids) {
         const last = id && this.#lookups.get(id);
-        if (id && !known.has(id) && !this.missing.has(id) && !(last && Date.now() < last.until)) this.#wanted.add(id);
+        if (id && !known.has(id) && !this.missing.has(id) && !(last && Date.now() < last.until))
+          this.#wanted.add(id);
       }
       if (this.#wanted.size && !this.#looking) void this.#lookup();
     });
@@ -231,19 +249,24 @@ export class Brewery {
         const found: JobSummary[] = [];
         const missing: string[] = [];
         const errors = { ...this.lookupErrors };
-        await Promise.all(ids.map(async (id) => {
-          const count = (this.#lookups.get(id)?.count ?? 0) + 1;
-          try {
-            const job = await findJob(id);
-            delete errors[id];
-            this.#lookups.delete(id);
-            if (job) found.push(job);
-            else missing.push(id);
-          } catch (error) {
-            errors[id] = errorText(error);
-            this.#lookups.set(id, { count, until: Date.now() + Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** count) });
-          }
-        }));
+        await Promise.all(
+          ids.map(async (id) => {
+            const count = (this.#lookups.get(id)?.count ?? 0) + 1;
+            try {
+              const job = await findJob(id);
+              delete errors[id];
+              this.#lookups.delete(id);
+              if (job) found.push(job);
+              else missing.push(id);
+            } catch (error) {
+              errors[id] = errorText(error);
+              this.#lookups.set(id, {
+                count,
+                until: Date.now() + Math.min(MAX_RETRY_MS, RETRY_MS * 2 ** count),
+              });
+            }
+          }),
+        );
         for (const id of ids) this.#wanted.delete(id);
         this.remember(found);
         if (missing.length) {
@@ -261,12 +284,16 @@ export class Brewery {
         }
         this.lookupErrors = errors;
       }
-    } finally { this.#looking = false; }
+    } finally {
+      this.#looking = false;
+    }
   }
 
   #dropStaleDetails() {
     // A cached detail of a job that was not terminal must be refreshed by its view.
-    const stale = (this.state?.jobs ?? []).filter((job) => this.details[job.id] && this.details[job.id].state !== job.state);
+    const stale = (this.state?.jobs ?? []).filter(
+      (job) => this.details[job.id] && this.details[job.id].state !== job.state,
+    );
     if (!stale.length) return;
     const next = { ...this.details };
     for (const job of stale) delete next[job.id];
@@ -297,7 +324,9 @@ function normalize(s: BrewState): BrewState {
     hosts: Array.isArray(s?.hosts) ? s.hosts : [],
     models: Array.isArray(s?.models) ? s.models : [],
     prompts: Array.isArray(s?.prompts) ? s.prompts : [],
-    jobs: Array.isArray(s?.jobs) ? s.jobs.map((j) => ({ ...j, input_ids: Array.isArray(j.input_ids) ? j.input_ids : [] })) : [],
+    jobs: Array.isArray(s?.jobs)
+      ? s.jobs.map((j) => ({ ...j, input_ids: Array.isArray(j.input_ids) ? j.input_ids : [] }))
+      : [],
   };
 }
 
