@@ -64,6 +64,7 @@ struct FakeProbeState {
     relay_handler: Option<RelayHandler>,
     edit_fail: Option<ProbeCallError>,
     scaled_fail: Option<ProbeCallError>,
+    map_zero_once: bool,
 }
 
 struct FakeProbe {
@@ -102,15 +103,23 @@ impl ProbeTransport for FakeProbe {
                     "cmdline": ["/usr/local/bin/flash_serve"],
                     "engine_kind": "flash_serve",
                 })),
-                "map" => Ok(json!({
-                    "total_tensors": 4,
-                    "mapped_tensors": 3,
-                    "editable_tensors": 2,
-                    "readonly_tensors": 2,
-                    "checkpoint_format": params["checkpoint_format"],
-                    "pid": st.engine_pid,
-                    "start_ticks": st.engine_start_ticks,
-                })),
+                "map" => {
+                    let mapped_tensors = if st.map_zero_once {
+                        st.map_zero_once = false;
+                        0
+                    } else {
+                        3
+                    };
+                    Ok(json!({
+                        "total_tensors": 4,
+                        "mapped_tensors": mapped_tensors,
+                        "editable_tensors": 2,
+                        "readonly_tensors": 2,
+                        "checkpoint_format": params["checkpoint_format"],
+                        "pid": st.engine_pid,
+                        "start_ticks": st.engine_start_ticks,
+                    }))
+                }
                 "list_tensors" => Ok(json!({
                     "total": 1,
                     "offset": 0,
@@ -2371,6 +2380,87 @@ async fn isolated_loom_allows_missing_cache_n_but_rejects_nonzero_and_waits_for_
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(ask_stale["code"], "stale_kv_cache");
+
+    state.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn isolated_loom_warms_up_and_remaps_when_initial_map_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("exports")).unwrap();
+    let loom_dir = dir.path().join("loom-pkg");
+    fs::create_dir_all(&loom_dir).unwrap();
+    fs::write(loom_dir.join("model.json"), "{}").unwrap();
+    let (probe, probe_state) = FakeProbe::new(191, 951);
+    {
+        let mut st = probe_state.lock().unwrap();
+        st.map_zero_once = true;
+        st.relay_handler = Some(Box::new(|params| {
+            let path = params["path"].as_str().unwrap_or("");
+            let body = if path == "/v1/models" {
+                json!({"data": [{"id": "loom-mock"}]})
+            } else {
+                json!({"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]})
+            };
+            Ok(json!({
+                "status": 200,
+                "headers": {"content-type": "application/json"},
+                "body_b64": B64.encode(serde_json::to_vec(&body).unwrap()),
+            }))
+        }));
+    }
+    let docker = Arc::new(FakeDocker {
+        probe: Mutex::new(Some(Arc::new(probe))),
+        ..Default::default()
+    });
+    let state = DaemonState::new(test_config(dir.path(), None), Arc::clone(&docker) as _);
+    let app = router(state.clone());
+
+    let (status, created) = send_json(
+        &app,
+        "POST",
+        "/v1/sessions",
+        Some(TEST_TOKEN),
+        Some(json!({
+            "mode": "isolated",
+            "checkpoint_path": loom_dir.display().to_string(),
+            "checkpoint_format": "loom",
+            "preset": "chat",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "created={created}");
+    let sid = created["session_id"].as_str().unwrap().to_owned();
+    assert_eq!(created["mapped_tensors"], 3);
+
+    let (status, listed) = send_json(
+        &app,
+        "GET",
+        &format!("/v1/sessions/{sid}/tensors?editable_only=true&limit=32"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "listed={listed}");
+
+    let calls = probe_state.lock().unwrap().calls.clone();
+    let map_calls = calls.iter().filter(|(op, _)| op == "map").count();
+    assert_eq!(
+        map_calls, 2,
+        "expected initial empty map + post-warmup remap"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(op, params)| op == "http_relay" && params["path"] == "/v1/chat/completions"),
+        "expected 1-token warmup chat completion relay"
+    );
+    let list_call = calls
+        .iter()
+        .find(|(op, _)| op == "list_tensors")
+        .expect("list_tensors call");
+    assert_eq!(list_call.1["editable_only"], true);
+    assert_eq!(list_call.1["limit"], 32);
 
     state.shutdown_all().await;
 }

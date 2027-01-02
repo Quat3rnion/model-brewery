@@ -1128,4 +1128,43 @@ for line in sys.stdin:
         assert_eq!(res["matched"], "r1");
         probe.close().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn stdio_probe_rejects_mismatched_reply_id_invalid_json_and_eof() {
+        let mismatch_script = r#"import json, sys
+sys.stdin.readline()
+for line in sys.stdin:
+    print(json.dumps({"id": "r99", "ok": True, "result": {}}), flush=True)
+"#;
+        let mut cmd = Command::new("python3");
+        cmd.args(["-I", "-c", mismatch_script]);
+        let probe = StdioProbe::spawn(cmd).await.unwrap();
+        let err = probe.call("ping", json!({})).await.unwrap_err();
+        assert_eq!(err.code, "invalid_probe_reply");
+        assert!(err.message.contains("probe reply id mismatch"));
+        probe.close().await.unwrap();
+
+        let bad_json_script = r#"import sys
+sys.stdin.readline()
+for line in sys.stdin:
+    print("not-json", flush=True)
+"#;
+        let mut cmd = Command::new("python3");
+        cmd.args(["-I", "-c", bad_json_script]);
+        let probe = StdioProbe::spawn(cmd).await.unwrap();
+        let err = probe.call("ping", json!({})).await.unwrap_err();
+        assert_eq!(err.code, "invalid_probe_reply");
+        probe.close().await.unwrap();
+
+        let eof_script = r#"import sys
+sys.stdin.readline()
+sys.stdin.readline()
+"#;
+        let mut cmd = Command::new("python3");
+        cmd.args(["-I", "-c", eof_script]);
+        let probe = StdioProbe::spawn(cmd).await.unwrap();
+        let err = probe.call("ping", json!({})).await.unwrap_err();
+        assert_eq!(err.code, "probe_exited");
+        probe.close().await.unwrap();
+    }
 }
