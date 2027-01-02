@@ -67,6 +67,7 @@ stages:
 
 .prep_ubuntu: &prep_ubuntu |
   umask 0022
+  [ -s /etc/machine-id ] || tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id
   chmod go-w /builds "$(dirname "$CI_PROJECT_DIR")" || true
   chmod -R go-w "$CI_PROJECT_DIR"
   chown -R ubuntu:ubuntu "$CI_PROJECT_DIR"
